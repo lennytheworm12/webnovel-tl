@@ -1,0 +1,147 @@
+{
+  "base_model": "Qwen/Qwen3-4B",
+  "hf_mix": "literary_continuity_v5",
+  "repetition_penalty": 1.08,
+  "env": {
+    "gpu_name": "Tesla T4",
+    "cuda_version": "13.0",
+    "torch_version": "2.14.1+cu130",
+    "transformers_version": "5.27.1",
+    "compute_dtype": "torch.float16"
+  },
+  "hf_dataset_used": "literary_continuity_v5:Bryan35406/fable-novel-eightsday:487x1,Bryan35406/the-voice:76x1,Bryan35406/agi-trilogy:40x1,Bryan35406/nykh:63x1,Bryan35406/buoys:27x1,Bryan35406/high-water-mark:10x1,kenantang/IdiomTranslate30[creatively]:200,traintogpb/aihub-koen-translation-integrated-small-100k[71382]:200",
+  "train_examples": 1748,
+  "train_seconds": 6613.14,
+  "train_metrics": {
+    "train_runtime": 6612.661,
+    "train_samples_per_second": 0.529,
+    "train_steps_per_second": 0.033,
+    "total_flos": 5.78542941494784e+16,
+    "train_loss": 1.0949371121146463,
+    "epoch": 2.0
+  },
+  "stress_report": {
+    "case_id": "ko_webnovel_stress_v1",
+    "track": "candidate",
+    "segment_count": 24,
+    "evaluated_count": 24,
+    "chrf_pp": 47.9,
+    "glossary": {
+      "matched_hits": 18,
+      "total_hits": 20,
+      "adherence_rate": 0.9,
+      "missed": [
+        {
+          "segment_index": 14,
+          "source": "표국",
+          "expected_target": "escort agency"
+        },
+        {
+          "segment_index": 21,
+          "source": "내공",
+          "expected_target": "internal energy"
+        }
+      ]
+    },
+    "detectors": {
+      "hanja_source_count": 3,
+      "hanja_paren_leak_count": 0,
+      "literal_sfx_count": 0,
+      "dangling_conjunction_count": 0,
+      "untranslated_cjk_count": 0,
+      "repetition_loop_count": 0
+    },
+    "by_tag": [
+      {
+        "tag": "formatting_sfx",
+        "count": 6,
+        "chrf_pp": 42.19
+      },
+      {
+        "tag": "glossary_consistency",
+        "count": 11,
+        "chrf_pp": 49.07
+      },
+      {
+        "tag": "idiom_literal",
+        "count": 5,
+        "chrf_pp": 42.27
+      },
+      {
+        "tag": "omission_hallucination",
+        "count": 2,
+        "chrf_pp": 69.29
+      },
+      {
+        "tag": "pronoun_subject",
+        "count": 3,
+        "chrf_pp": 45.28
+      },
+      {
+        "tag": "prose_stiffness",
+        "count": 8,
+        "chrf_pp": 42.97
+      },
+      {
+        "tag": "speech_level",
+        "count": 3,
+        "chrf_pp": 61.76
+      }
+    ]
+  },
+  "repetition_loop_count": 0,
+  "stress_warnings": [],
+  "opus_chrf_pp": 30.99,
+  "opus_warnings": [],
+  "spotlight": [
+    {
+      "index": 0,
+      "raw": "한도진은 선협 이야기를 꿈꿨지만, 현실이 이토록 가혹할 줄은 몰랐다.",
+      "mtl": "Han Do-jin dreamed of a martial arts story, not imagining reality would be this harsh.",
+      "human": "Han Do-jin had dreamed of stepping into a xianxia tale, never expecting the reality to be so brutal.",
+      "candidate": "Han Do-jin dreamed of xianxia, yet he had never imagined reality would be so cruel."
+    },
+    {
+      "index": 2,
+      "raw": "북쪽 능선 너머로 검을 탄 채 구름을 가르는 괴인이 나타났다는 소문이 돌았다.",
+      "mtl": "Rumor said a monster appeared over the northern hill, wielding a sword and flying in the clouds.",
+      "human": "Rumors claimed an eccentric had been glimpsed beyond the northern ridge, riding a flying sword across the clouds.",
+      "candidate": "A rumor spread that an eccentric man, riding a blade across the northern ridge, was carving clouds."
+    },
+    {
+      "index": 3,
+      "raw": "\"어머, 서 할아버지. 아침부터 벌써 약재를 달이셨어요?\"",
+      "mtl": "\"Oh dear, Mr. Seo. Did you already boil medicine in the morning?\"",
+      "human": "\"Oh my, Grandfather Seo. Did you already brew the tonic this morning?\"",
+      "candidate": "\"Oh, Master Seo. You've already brewed herbs this morning?\""
+    },
+    {
+      "index": 4,
+      "raw": "\"아이고, 두야…. 새벽부터 결계가 왜 또 난리람?\"",
+      "mtl": "\"Oh my, Du-ya... Why did the barrier go wild again at dawn?\"",
+      "human": "\"Ugh, my head... Why did the barrier flare up again at dawn?\"",
+      "candidate": "\"Ugh... two days... why is the barrier still causing trouble?\""
+    },
+    {
+      "index": 5,
+      "raw": "이것이 정말 노인들이 전설로만 속삭이던 회귀(回歸)란 말인가?",
+      "mtl": "Could this be the return (regression) that old elders whispered in legends?",
+      "human": "Could this really be the regression the old elders whispered about in legends?",
+      "candidate": "Is this truly what the old people whispered about as a legend — regression?"
+    },
+    {
+      "index": 9,
+      "raw": "차분히 눈을 감은 채, 영역을 펼쳐 안마당을 훑어보았다.",
+      "mtl": "He closed his eyes calmly and swept the yard with his domain.",
+      "human": "Closing her eyes calmly, she swept the courtyard with her Spirit Zone.",
+      "candidate": "Closing her eyes calmly, she spread out her spirit zone to scan the courtyard."
+    },
+    {
+      "index": 11,
+      "raw": "오싹! 고요하던 안마당에 순식간에 음산한 한기가 스며들었다.",
+      "mtl": "Shiver! The quiet yard suddenly became dark and cold.",
+      "human": "A sudden chill ran down his spine as the silent courtyard darkened.",
+      "candidate": "A chill ran down her spine! The once-silent courtyard was suddenly filled with a heavy, frosty air."
+    }
+  ]
+}

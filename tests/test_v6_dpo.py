@@ -1,0 +1,1440 @@
+"""Unit tests for Gemini Decision 2 default and Stage 3 dual-lane DPO pipeline."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+from pathlib import Path
+from typing import Any, Mapping
+
+import pytest
+
+from webnovel_tl import (
+    ChunkContext,
+    GlossaryEntry,
+    PreferencePair,
+    SourceLang,
+    dump_dpo_jsonl,
+    load_dpo_jsonl,
+)
+from webnovel_tl.rl_env import PreferenceVerificationError
+from webnovel_tl.judge import (
+    DEFAULT_DECISION_MODEL,
+    GeminiDecisionBackend,
+    _is_transient_decision_error,
+)
+
+_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_script(name: str) -> Any:
+    path = _ROOT / "scripts" / name
+    spec = importlib.util.spec_from_file_location(name.removesuffix(".py"), path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_decision_2_default_and_transient_timeout_retry() -> None:
+    assert DEFAULT_DECISION_MODEL == "gemini-decision-2"
+    assert _is_transient_decision_error(RuntimeError("Request timed out.")) is True
+    assert _is_transient_error_msg("429 Resource Exhausted") is True
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeUsage:
+        total_input_tokens = 120
+
+    class _FakeResp:
+        usage = _FakeUsage()
+        answers = {"ok": {"type": "noul", "noul": 0.9, "confidence": 0.9}}
+
+    class _FakeDecisions:
+        def create(self, *, model: str, input: str, questions: Mapping[str, Any]) -> Any:
+            calls.append({"model": model, "input": input, "questions": dict(questions)})
+            if len(calls) == 1:
+                raise RuntimeError("read operation timed out")
+            return _FakeResp()
+
+    class _FakeClient:
+        decisions = _FakeDecisions()
+
+    sleeps: list[float] = []
+    backend = GeminiDecisionBackend(_FakeClient(), backoff_base_s=0.1, sleep_fn=sleeps.append)
+    assert backend.model == "gemini-decision-2"
+    out = backend.decide("test input", {"ok": {"type": "noul"}})
+    assert out["ok"]["noul"] == 0.9
+    assert len(calls) == 2
+    assert sleeps == [0.1]
+    assert backend.total_input_tokens == 120
+
+
+def _is_transient_error_msg(msg: str) -> bool:
+    return _is_transient_decision_error(RuntimeError(msg))
+
+
+def test_build_dpo_prompts_serialization_pov_and_leakage() -> None:
+    src = (_ROOT / "scripts" / "build_dpo_prompts.py").read_text(encoding="utf-8")
+    ast.parse(src)
+    mod = _load_script("build_dpo_prompts.py")
+
+    assert mod.first_person_ratio(["그는 검을 들었다.", "바람이 불었다."]) == 0.0
+    assert mod.first_person_ratio(["나는 검을 들었다.", "바람이 불었다."]) == 0.5
+
+    ctx = ChunkContext(
+        case_id="seed_case",
+        chunk_index=1,
+        source_paragraphs=("유진은 안마당을 살폈다.", "서연이 고개를 끄덕였다."),
+        prev_tail=("A lantern flickered in the rain.",),
+        glossary=(GlossaryEntry(source="유진", target="Yujin", category="character", notes="Male"),),
+        prev_summary="At the forge.",
+        source_lang=SourceLang.KO,
+        genre="murim",
+    )
+    payload = mod.serialize_chunk_context(ctx, domain="webnovel_seed")
+    restored, domain = mod.deserialize_chunk_context(payload)
+    assert restored == ctx
+    assert domain == "webnovel_seed"
+
+    mod.assert_no_prompt_leakage([(ctx, domain)], ["전혀 다른 홀드아웃 문장입니다."])
+    with pytest.raises(ValueError, match="Eval leakage detected"):
+        mod.assert_no_prompt_leakage([(ctx, domain)], ["유진은 안마당을 살폈다."])
+
+
+def test_generate_dpo_rollouts_helpers_and_syntax() -> None:
+    src = (_ROOT / "scripts" / "generate_dpo_rollouts_colab.py").read_text(encoding="utf-8")
+    ast.parse(src)
+    mod = _load_script("generate_dpo_rollouts_colab.py")
+
+    # Natural </think> close before padding and eos
+    ids, forced = mod._extract_phase1_reasoning(
+        [10, 11, 12, 999, 2, 0, 0],
+        think_end_id=999,
+        eos_id=2,
+        pad_id=0,
+    )
+    assert ids == [10, 11, 12]
+    assert forced is False
+
+    # Missing </think> -> forced close with pad/eos trimmed
+    ids2, forced2 = mod._extract_phase1_reasoning(
+        [10, 11, 12, 0, 0],
+        think_end_id=999,
+        eos_id=2,
+        pad_id=0,
+    )
+    assert ids2 == [10, 11, 12]
+    assert forced2 is True
+
+    padded, masks = mod._left_pad_sequences([[1, 2], [3, 4, 5, 6]], pad_id=0)
+    assert padded == [[0, 0, 1, 2], [3, 4, 5, 6]]
+    assert masks == [[0, 0, 1, 1], [1, 1, 1, 1]]
+
+    assert mod._split_rollout_budgets(4, [280, 512]) == [(280, 2), (512, 2)]
+    assert mod._clean_reasoning_text("<think>  Plan here.\n</think>") == "Plan here."
+
+
+def test_score_dpo_rollouts_dual_lane() -> None:
+    src = (_ROOT / "scripts" / "score_dpo_rollouts.py").read_text(encoding="utf-8")
+    ast.parse(src)
+    mod = _load_script("score_dpo_rollouts.py")
+
+    class _FakeJudge:
+        def decide(self, input_text: str, questions: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+            if "inner courtyard" in input_text:
+                return {
+                    "cross_chunk_continuity": {"type": "score", "score": 3.5},
+                    "english_fluency": {"type": "score", "score": 3.5},
+                    "dialogue_voice": {"type": "score", "score": 3.5},
+                    "completeness_subtext": {"type": "score", "score": 3.5},
+                }
+            return {
+                "cross_chunk_continuity": {"type": "score", "score": 1.5},
+                "english_fluency": {"type": "score", "score": 2.0},
+                "dialogue_voice": {"type": "score", "score": 2.0},
+                "completeness_subtext": {"type": "score", "score": 2.0},
+            }
+
+    record = {
+        "case_id": "seed_01",
+        "chunk_index": 0,
+        "domain": "webnovel_seed",
+        "source_paragraphs": ["유진은 조용히 안마당을 살폈다."],
+        "prev_tail": [],
+        "glossary": [{"source": "유진", "target": "Yujin", "category": "character", "notes": "Male"}],
+        "prev_summary": "",
+        "source_lang": "ko",
+        "genre": "murim",
+        "rollouts": [
+            {
+                "raw_answer": "[1] Yujin quietly surveyed the inner courtyard.",
+                "reasoning": "Subject is Yujin (3rd person); 안마당 = inner courtyard.",
+                "think_tokens": 120,
+                "forced_close": False,
+                "budget": 280,
+            },
+            {
+                "raw_answer": "[1] I quietly looked around the massage hall.",
+                "reasoning": "Long rambling reasoning hitting cap.",
+                "think_tokens": 512,
+                "forced_close": True,
+                "budget": 512,
+            },
+        ],
+    }
+
+    think_pair, think_stats = mod.score_prompt_rollouts(
+        record,
+        judge_backend=_FakeJudge(),
+        thinking_mode=True,
+        concise_thinking_hint=True,
+        min_margin=5.0,
+    )
+    assert think_pair is not None
+    assert think_pair.thinking_mode is True
+    assert "Keep internal reasoning concise" in think_pair.system_prompt
+    assert "inner courtyard" in think_pair.chosen
+    assert "안마당 = inner courtyard" in think_pair.chosen_reasoning
+    assert think_stats["chosen_tok"] == 120
+    assert think_stats["rejected_forced"] is True
+
+    reloaded = load_dpo_jsonl(dump_dpo_jsonl([think_pair]))
+    assert reloaded == [think_pair]
+
+    off_pair, _ = mod.score_prompt_rollouts(
+        record,
+        judge_backend=_FakeJudge(),
+        thinking_mode=False,
+        concise_thinking_hint=False,
+        min_margin=5.0,
+    )
+    assert off_pair is not None
+    assert off_pair.thinking_mode is False
+    assert off_pair.chosen_reasoning == ""
+
+
+def test_train_dpo_colab_texts_and_loss() -> None:
+    src = (_ROOT / "scripts" / "train_dpo_colab.py").read_text(encoding="utf-8")
+    ast.parse(src)
+    mod = _load_script("train_dpo_colab.py")
+
+    class _FakeTok:
+        eos_token = "<|im_end|>"
+
+        def __call__(self, text: str, *, add_special_tokens: bool = False) -> dict[str, list[int]]:
+            return {"input_ids": [ord(ch) for ch in text]}
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = False,
+        ) -> str:
+            parts = [f"<|{m['role']}|>{m['content']}<|end|>" for m in messages]
+            if add_generation_prompt:
+                parts.append("<|assistant|>" if enable_thinking else "<|assistant|><think>\n\n</think>")
+            return "".join(parts)
+
+    tok = _FakeTok()
+    pair = PreferencePair(
+        case_id="c",
+        chunk_index=0,
+        system_prompt="SYS",
+        user_prompt="USR",
+        chosen="[1] Good.",
+        rejected="[1] Bad.",
+        chosen_reward=88.0,
+        rejected_reward=55.0,
+        rejected_violations=("glossary_miss",),
+        chosen_reasoning="Good plan.",
+        rejected_reasoning="Bad plan.",
+        thinking_mode=True,
+    )
+
+    p_on, c_on, r_on = mod._build_dpo_training_texts(tok, pair, thinking_mode=True)
+    assert p_on.endswith("<|assistant|>")
+    assert c_on.startswith(p_on + "<think>\nGood plan.\n</think>\n\n[1] Good.")
+    assert r_on.startswith(p_on + "<think>\nBad plan.\n</think>\n\n[1] Bad.")
+
+    p_off, c_off, r_off = mod._build_dpo_training_texts(tok, pair, thinking_mode=False)
+    assert p_off.endswith("<think>\n\n</think>")
+    assert c_off.startswith(p_off + "[1] Good.")
+    assert r_off.startswith(p_off + "[1] Bad.")
+
+    torch = pytest.importorskip("torch")
+    pi_c = torch.tensor(-10.0, requires_grad=True)
+    pi_r = torch.tensor(-12.0, requires_grad=True)
+    loss, metrics = mod.compute_dpo_loss(
+        pi_c, pi_r, -10.0, -12.0, beta=0.1, nll_weight=0.05, chosen_token_count=10
+    )
+    loss.backward()
+    assert metrics["reward_margin"] == pytest.approx(0.0, abs=1e-6)
+    # Increasing chosen logp lowers loss -> negative gradient; decreasing rejected logp lowers loss -> positive gradient
+    assert float(pi_c.grad.item()) < 0.0
+    assert float(pi_r.grad.item()) > 0.0
+
+
+def test_export_gguf_colab_templates_and_syntax() -> None:
+    src = (_ROOT / "scripts" / "export_gguf_colab.py").read_text(encoding="utf-8")
+    ast.parse(src)
+    mod = _load_script("export_gguf_colab.py")
+
+    mf_on = mod.render_ollama_modelfile("webnovel-qwen3-8b-Q4_K_M.gguf", thinking_mode=True)
+    assert "FROM ./webnovel-qwen3-8b-Q4_K_M.gguf" in mf_on
+    assert "PARAMETER temperature 0.6" in mf_on
+    assert "PARAMETER top_p 0.95" in mf_on
+    assert "PARAMETER repeat_penalty 1.08" in mf_on
+
+    mf_off = mod.render_ollama_modelfile("webnovel-qwen3-8b-Q4_K_M.gguf", thinking_mode=False)
+    assert "PARAMETER temperature 0.2" in mf_off
+
+    readme = mod.render_local_8gb_readme(
+        "webnovel-qwen3-8b-Q4_K_M.gguf",
+        model_name="webnovel-qwen3-8b",
+        thinking_mode=True,
+    )
+    assert "webnovel-tl translate-book" in readme
+    assert "--thinking --concise-thinking" in readme
+    assert "llama-server -m ./webnovel-qwen3-8b-Q4_K_M.gguf" in readme
+
+
+def test_preference_pair_mask_think_loss_invariants_and_roundtrip() -> None:
+    pair = PreferencePair(
+        case_id="cb_01",
+        chunk_index=0,
+        system_prompt="SYS",
+        user_prompt="USR",
+        chosen="[1] Frontier crisp prose.",
+        rejected="[1] Base clunky prose.",
+        chosen_reward=84.5,
+        rejected_reward=54.0,
+        rejected_violations=(),
+        chosen_reasoning="Keep 3rd person; resolve idiom cleanly.",
+        rejected_reasoning="Keep 3rd person; resolve idiom cleanly.",
+        thinking_mode=True,
+        mask_think_loss=True,
+    )
+    reloaded = load_dpo_jsonl(dump_dpo_jsonl([pair]))
+    assert reloaded == [pair]
+    assert '"mask_think_loss": true' in dump_dpo_jsonl([pair])
+
+    # Backward compatibility with legacy JSONL omitting mask_think_loss
+    legacy_line = json.dumps(
+        {
+            "case_id": "old_01",
+            "chunk_index": 0,
+            "system_prompt": "SYS",
+            "user_prompt": "USR",
+            "chosen": "[1] Good.",
+            "rejected": "[1] Bad.",
+            "chosen_reward": 70.0,
+            "rejected_reward": 50.0,
+            "rejected_violations": [],
+            "thinking_mode": True,
+            "chosen_reasoning": "Plan A.",
+            "rejected_reasoning": "Plan B.",
+        }
+    )
+    legacy_loaded = load_dpo_jsonl(legacy_line)
+    assert len(legacy_loaded) == 1
+    assert legacy_loaded[0].mask_think_loss is False
+
+    # Reject thinking_mode=False when mask_think_loss=True
+    bad_off = PreferencePair(
+        case_id="cb_bad1",
+        chunk_index=0,
+        system_prompt="SYS",
+        user_prompt="USR",
+        chosen="[1] A.",
+        rejected="[1] B.",
+        chosen_reward=80.0,
+        rejected_reward=50.0,
+        rejected_violations=(),
+        chosen_reasoning="Plan.",
+        rejected_reasoning="Plan.",
+        thinking_mode=False,
+        mask_think_loss=True,
+    )
+    with pytest.raises(PreferenceVerificationError, match="mask_think_loss requires thinking_mode=True"):
+        dump_dpo_jsonl([bad_off])
+
+    # Reject mismatched reasoning when mask_think_loss=True
+    bad_diff = PreferencePair(
+        case_id="cb_bad2",
+        chunk_index=0,
+        system_prompt="SYS",
+        user_prompt="USR",
+        chosen="[1] A.",
+        rejected="[1] B.",
+        chosen_reward=80.0,
+        rejected_reward=50.0,
+        rejected_violations=(),
+        chosen_reasoning="Plan A.",
+        rejected_reasoning="Plan B.",
+        thinking_mode=True,
+        mask_think_loss=True,
+    )
+    with pytest.raises(PreferenceVerificationError, match="chosen_reasoning == rejected_reasoning"):
+        dump_dpo_jsonl([bad_diff])
+
+
+def test_train_dpo_colab_encode_answer_masked() -> None:
+    mod = _load_script("train_dpo_colab.py")
+
+    class _CharTok:
+        eos_token = "<|im_end|>"
+
+        def __call__(self, text: str, *, add_special_tokens: bool = False) -> dict[str, list[int]]:
+            return {"input_ids": [ord(ch) for ch in text]}
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = False,
+        ) -> str:
+            parts = [f"<|{m['role']}|>{m['content']}<|end|>" for m in messages]
+            if add_generation_prompt:
+                parts.append("<|assistant|>")
+            return "".join(parts)
+
+    tok = _CharTok()
+    masked_pair = PreferencePair(
+        case_id="m",
+        chunk_index=0,
+        system_prompt="SYS",
+        user_prompt="USR",
+        chosen="[1] Frontier line.",
+        rejected="[1] Base line.",
+        chosen_reward=85.0,
+        rejected_reward=52.0,
+        rejected_violations=(),
+        chosen_reasoning="Shared concise plan.",
+        rejected_reasoning="Shared concise plan.",
+        thinking_mode=True,
+        mask_think_loss=True,
+    )
+    enc = mod._encode_dpo_pair(tok, masked_pair, thinking_mode=True)
+    assert enc["mask_think_loss"] is True
+    start = enc["loss_start_len"]
+    expected_prefix = "<|system|>SYS<|end|><|user|>USR<|end|><|assistant|><think>\nShared concise plan.\n</think>\n\n"
+    assert start == len(expected_prefix)
+    assert enc["chosen_ids"][:start] == enc["rejected_ids"][:start]
+    assert "".join(chr(x) for x in enc["chosen_ids"][start:]).startswith("[1] Frontier line.")
+    assert "".join(chr(x) for x in enc["rejected_ids"][start:]).startswith("[1] Base line.")
+
+
+def test_build_dpo_prompts_preserve_and_pov_filter(tmp_path: Path) -> None:
+    mod = _load_script("build_dpo_prompts.py")
+    existing_ctx = ChunkContext(
+        case_id="bryan_s1_row0",
+        chunk_index=0,
+        source_paragraphs=("유진은 조용히 문을 열었다.", "바람이 불었다."),
+        glossary=(),
+        source_lang=SourceLang.KO,
+        genre="literary_fiction",
+    )
+    existing_path = tmp_path / "existing.jsonl"
+    existing_path.write_text(
+        json.dumps(mod.serialize_chunk_context(existing_ctx, domain="bryan_fiction"), ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    preserved, skip_keys, skip_norms = mod._load_preserved_prompts(existing_path)
+    assert len(preserved) == 1
+    assert ("bryan_s1_row0", 0) in skip_keys
+
+    rows = [
+        {"id": "row0", "ko": "유진은 조용히 문을 열었다.\n\n바람이 불었다.", "en": ""},
+        {"id": "row1", "ko": "나는 오늘 시장에 갔다.\n\n내가 고른 사과가 달았다.", "en": ""},
+        {"id": "row2", "ko": "철수는 대장간으로 들어갔다.\n\n불꽃이 타올랐다.", "en": ""},
+    ]
+    added = mod._collect_bryan_prompts(
+        [("s1", rows)],
+        holdout_norm=set(),
+        domain_glossary=(),
+        max_chunks=10,
+        max_first_person_ratio=0.25,
+        skip_keys=skip_keys,
+        skip_norms=skip_norms,
+    )
+    assert len(added) == 1
+    assert added[0][0].case_id == "bryan_s1_row2"
+
+
+def test_distill_frontier_and_mixed_dpo_scoring() -> None:
+    distill_src = (_ROOT / "scripts" / "distill_v6_r2_frontier.py").read_text(encoding="utf-8")
+    ast.parse(distill_src)
+    distill_mod = _load_script("distill_v6_r2_frontier.py")
+    score_mod = _load_script("score_dpo_rollouts.py")
+
+    class _FakeTL:
+        def complete(self, sys_p: str, usr_p: str) -> str:
+            return "[1] Yujin quietly surveyed the inner courtyard."
+
+    class _FakeJudge:
+        def decide(self, input_text: str, questions: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+            if "inner courtyard" in input_text:
+                return {
+                    "cross_chunk_continuity": {"type": "score", "score": 3.5},
+                    "english_fluency": {"type": "score", "score": 3.5},
+                    "dialogue_voice": {"type": "score", "score": 3.5},
+                    "completeness_subtext": {"type": "score", "score": 3.5},
+                }
+            if "wooden veranda" in input_text:
+                return {
+                    "cross_chunk_continuity": {"type": "score", "score": 2.0},
+                    "english_fluency": {"type": "score", "score": 2.0},
+                    "dialogue_voice": {"type": "score", "score": 2.0},
+                    "completeness_subtext": {"type": "score", "score": 2.0},
+                }
+            return {
+                "cross_chunk_continuity": {"type": "score", "score": 1.0},
+                "english_fluency": {"type": "score", "score": 1.0},
+                "dialogue_voice": {"type": "score", "score": 1.0},
+                "completeness_subtext": {"type": "score", "score": 1.0},
+            }
+
+    ctx = ChunkContext(
+        case_id="mix_01",
+        chunk_index=0,
+        source_paragraphs=("유진은 조용히 안마당을 살폈다.",),
+        glossary=(GlossaryEntry(source="유진", target="Yujin", category="character", notes="Male"),),
+        source_lang=SourceLang.KO,
+        genre="murim",
+    )
+    frontier_rec = distill_mod.distill_frontier_prompt(
+        ctx, domain="webnovel_seed", tl_backend=_FakeTL(), judge_backend=_FakeJudge()
+    )
+    assert frontier_rec["hard_gates_passed"] is True
+    assert frontier_rec["total_reward"] > 80.0
+
+    rollout_record = {
+        "case_id": "mix_01",
+        "chunk_index": 0,
+        "domain": "webnovel_seed",
+        "source_paragraphs": ["유진은 조용히 안마당을 살폈다."],
+        "prev_tail": [],
+        "glossary": [{"source": "유진", "target": "Yujin", "category": "character", "notes": "Male"}],
+        "prev_summary": "",
+        "source_lang": "ko",
+        "genre": "murim",
+        "rollouts": [
+            {
+                "raw_answer": "[1] Yujin quietly checked the wooden veranda.",
+                "reasoning": "Natural close plan on Yujin.",
+                "think_tokens": 180,
+                "forced_close": False,
+                "budget": 280,
+            },
+            {
+                "raw_answer": "[1] Someone quietly looked at the floor.",
+                "reasoning": "Forced noisy plan.",
+                "think_tokens": 512,
+                "forced_close": True,
+                "budget": 512,
+            },
+        ],
+    }
+
+    emitted, stats = score_mod.score_prompt_rollouts_mixed(
+        rollout_record,
+        frontier_record=frontier_rec,
+        judge_backend=_FakeJudge(),
+        thinking_mode=True,
+        concise_thinking_hint=True,
+        min_frontier_reward=72.0,
+        min_frontier_margin=10.0,
+        onpolicy_min_margin=8.0,
+    )
+    assert stats["has_cross_basin"] is True
+    assert stats["has_on_policy"] is True
+    assert len(emitted) == 2
+
+    cb, onp = emitted[0], emitted[1]
+    assert cb.mask_think_loss is True
+    assert "inner courtyard" in cb.chosen
+    assert "wooden veranda" in cb.rejected
+    assert cb.chosen_reasoning == cb.rejected_reasoning == "Natural close plan on Yujin."
+
+    assert onp.mask_think_loss is False
+    assert "wooden veranda" in onp.chosen
+    assert onp.chosen_reasoning == "Natural close plan on Yujin."
+    assert onp.rejected_reasoning == "Forced noisy plan."
+
+
+@pytest.mark.parametrize(
+    ("num_rollouts", "max_batch_size", "expected"),
+    [
+        (8, 0, [8]),
+        (8, 8, [8]),
+        (8, 12, [8]),
+        (8, 4, [4, 4]),
+        (7, 3, [3, 3, 1]),
+        (1, 4, [1]),
+    ],
+)
+def test_plan_rollout_batches(num_rollouts: int, max_batch_size: int, expected: list[int]) -> None:
+    mod = _load_script("generate_dpo_rollouts_colab.py")
+    assert mod._plan_rollout_batches(num_rollouts, max_batch_size) == expected
+    with pytest.raises(ValueError, match="num_rollouts"):
+        mod._plan_rollout_batches(0, 4)
+
+
+@pytest.mark.parametrize(
+    ("prompt_text", "bos_token", "expected"),
+    [
+        ("<bos><start_of_turn>user\nHi", "<bos>", False),
+        ("<start_of_turn>user\nHi", "<bos>", True),
+        ("Hello", None, True),
+        ("Hello", "", True),
+    ],
+)
+def test_should_add_special_tokens(prompt_text: str, bos_token: str | None, expected: bool) -> None:
+    mod = _load_script("run_ood_colab_eval.py")
+    assert mod._should_add_special_tokens(prompt_text, bos_token) is expected
+
+
+@pytest.mark.parametrize(
+    ("installed_version", "expected"),
+    [
+        (None, True),
+        ("4.50.9", True),
+        ("4.51.0", False),
+        ("4.57.6", False),
+        ("5.10.0", False),
+        ("5.27.1", False),
+    ],
+)
+def test_needs_transformers_install(installed_version: str | None, expected: bool) -> None:
+    mod = _load_script("run_ood_colab_eval.py")
+    assert mod._needs_transformers_install(installed_version) is expected
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ((None,), []),
+        ((151645,), [151645]),
+        (([1, 106, 50],), [1, 106, 50]),
+        (([1, 106, 1], 106, (50, -1, None, True, 99)), [1, 106, 50, 99]),
+        ((-1, -5, None), []),
+    ],
+)
+def test_normalize_token_ids(values: tuple[Any, ...], expected: list[int]) -> None:
+    mod = _load_script("run_ood_colab_eval.py")
+    assert mod._normalize_token_ids(*values) == expected
+
+
+def test_load_4bit_model_fallback_and_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    mod = _load_script("run_ood_colab_eval.py")
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _CausalLoader:
+        @staticmethod
+        def from_pretrained(model_id: str, **kwargs: Any) -> Any:
+            calls.append(("causal", kwargs))
+            raise ValueError("Unrecognized configuration class for CausalLM")
+
+    class _ImageTextLoader:
+        @staticmethod
+        def from_pretrained(model_id: str, **kwargs: Any) -> Any:
+            calls.append(("image_text", kwargs))
+            raise ValueError("Unrecognized configuration class for ImageTextToText")
+
+    class _MultimodalLoader:
+        @staticmethod
+        def from_pretrained(model_id: str, **kwargs: Any) -> Any:
+            calls.append(("multimodal", kwargs))
+            if "dtype" in kwargs:
+                raise TypeError("from_pretrained() got an unexpected keyword argument 'dtype'")
+            return {"loaded_by": "multimodal", "model_id": model_id, "kwargs": kwargs}
+
+    fake_tf = types.SimpleNamespace(
+        AutoModelForCausalLM=_CausalLoader,
+        AutoModelForImageTextToText=_ImageTextLoader,
+        AutoModelForMultimodalLM=_MultimodalLoader,
+    )
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+
+    loaded = mod._load_4bit_model(
+        "google/gemma-4-12B-it",
+        quantization_config="bnb",
+        compute_dtype="bf16",
+        revision=None,
+        hf_token=None,
+        trust_remote_code=False,
+    )
+    assert loaded["loaded_by"] == "multimodal"
+    assert loaded["kwargs"]["torch_dtype"] == "bf16"
+    assert "dtype" not in loaded["kwargs"]
+    assert [name for name, _ in calls] == ["causal", "image_text", "multimodal", "multimodal"]
+
+
+def test_gemini_interactions_backend_tracks_thought_tokens() -> None:
+    import types
+
+    mod = _load_script("run_gemini_bench.py")
+    seen_cfg: list[dict[str, Any]] = []
+
+    class _FakeInteractions:
+        def create(self, **kwargs: Any) -> Any:
+            seen_cfg.append(dict(kwargs.get("generation_config") or {}))
+            usage = types.SimpleNamespace(
+                total_input_tokens=850,
+                total_output_tokens=455,
+                total_thought_tokens=200,
+                total_tokens=1505,
+            )
+            return types.SimpleNamespace(output_text="[1] Hello.", usage=usage)
+
+    fake_client = types.SimpleNamespace(interactions=_FakeInteractions())
+    backend = mod._GeminiInteractionsBackend(
+        fake_client,
+        "gemini-4-helium",
+        max_output_tokens=8192,
+        thinking_level="low",
+    )
+    out = backend.complete("sys", "usr")
+    assert out == "[1] Hello."
+    assert seen_cfg == [{"max_output_tokens": 8192, "thinking_level": "low"}]
+    assert backend.input_tokens == 850
+    assert backend.output_tokens == 455
+    assert backend.thought_tokens == 200
+    assert backend.total_tokens == 1505
+
+
+def test_gemini_interactions_backend_service_tier_flex() -> None:
+    import types
+
+    mod = _load_script("run_gemini_bench.py")
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class _FakeInteractions:
+        def create(self, **kwargs: Any) -> Any:
+            seen_kwargs.append(dict(kwargs))
+            return types.SimpleNamespace(output_text="[1] Ok.", usage=None)
+
+    fake_client = types.SimpleNamespace(interactions=_FakeInteractions())
+    backend_std = mod._GeminiInteractionsBackend(fake_client, "gemini-4-helium")
+    backend_std.complete("sys", "usr")
+    assert "service_tier" not in seen_kwargs[0]
+    assert seen_kwargs[0]["timeout"] == 120.0
+
+    backend_flex = mod._GeminiInteractionsBackend(
+        fake_client,
+        "gemini-4-helium",
+        service_tier="flex",
+    )
+    backend_flex.complete("sys", "usr")
+    assert seen_kwargs[1]["service_tier"] == "flex"
+    assert seen_kwargs[1]["timeout"] == 600.0
+
+
+@pytest.mark.parametrize(
+    ("token_map", "unk_token_id", "expected"),
+    [
+        ({"</think>": 151668, "<channel|>": 50}, 0, 151668),
+        ({"</think>": 151668}, None, 151668),
+        ({"</think>": None, "<channel|>": 50}, None, 50),
+        ({"</think>": -1, "<channel|>": 49}, None, 49),
+        ({"</think>": 3, "<channel|>": 50}, 3, 50),
+        ({"</think>": 3, "<channel|>": 3}, 3, None),
+        ({}, None, None),
+    ],
+)
+def test_resolve_think_end_token_id(
+    token_map: dict[str, int | None],
+    unk_token_id: int | None,
+    expected: int | None,
+) -> None:
+    utils = _load_script("colab_model_utils.py")
+
+    class _FakeThinkTok:
+        def __init__(self) -> None:
+            self.unk_token_id = unk_token_id
+
+        def convert_tokens_to_ids(self, tok: str) -> int | None:
+            return token_map.get(tok, unk_token_id)
+
+    tok = _FakeThinkTok()
+    assert utils._resolve_think_end_token_id(tok) == expected
+
+
+@pytest.mark.parametrize(
+    ("case_name", "module_names", "cfg_attrs", "expect_list", "expected_matched"),
+    [
+        (
+            "pure_text_qwen3",
+            [
+                "model.layers.0.self_attn.q_proj",
+                "model.layers.0.self_attn.k_proj",
+                "model.layers.0.self_attn.v_proj",
+                "model.layers.0.self_attn.o_proj",
+                "model.layers.0.mlp.gate_proj",
+                "model.layers.0.mlp.up_proj",
+                "model.layers.0.mlp.down_proj",
+            ],
+            {},
+            True,
+            [
+                "model.layers.0.self_attn.q_proj",
+                "model.layers.0.self_attn.k_proj",
+                "model.layers.0.self_attn.v_proj",
+                "model.layers.0.self_attn.o_proj",
+                "model.layers.0.mlp.gate_proj",
+                "model.layers.0.mlp.up_proj",
+                "model.layers.0.mlp.down_proj",
+            ],
+        ),
+        (
+            "gemma4_e4b_multimodal_vision_audio",
+            [
+                "model.vision_tower.encoder.layers.0.self_attn.q_proj",
+                "model.vision_tower.encoder.layers.0.self_attn.k_proj",
+                "model.vision_tower.encoder.layers.0.mlp.gate_proj",
+                "model.audio_tower.layers.0.self_attn.q_proj",
+                "model.audio_tower.layers.0.self_attn.v_proj",
+                "model.embed_vision.embedding_projection",
+                "model.embed_audio.embedding_projection",
+                "model.language_model.layers.0.self_attn.q_proj",
+                "model.language_model.layers.0.self_attn.k_proj",
+                "model.language_model.layers.0.self_attn.v_proj",
+                "model.language_model.layers.0.self_attn.o_proj",
+                "model.language_model.layers.0.mlp.gate_proj",
+                "model.language_model.layers.0.mlp.up_proj",
+                "model.language_model.layers.0.mlp.down_proj",
+            ],
+            {"vision_config": object(), "audio_config": object()},
+            False,
+            [
+                "model.language_model.layers.0.self_attn.q_proj",
+                "model.language_model.layers.0.self_attn.k_proj",
+                "model.language_model.layers.0.self_attn.v_proj",
+                "model.language_model.layers.0.self_attn.o_proj",
+                "model.language_model.layers.0.mlp.gate_proj",
+                "model.language_model.layers.0.mlp.up_proj",
+                "model.language_model.layers.0.mlp.down_proj",
+            ],
+        ),
+        (
+            "gemma4_12b_unified_multimodal",
+            [
+                "model.embed_vision.proj",
+                "model.embed_audio.proj",
+                "model.language_model.layers.0.self_attn.q_proj",
+                "model.language_model.layers.0.self_attn.o_proj",
+                "model.language_model.layers.0.mlp.down_proj",
+            ],
+            {"vision_config": object()},
+            False,
+            [
+                "model.language_model.layers.0.self_attn.q_proj",
+                "model.language_model.layers.0.self_attn.o_proj",
+                "model.language_model.layers.0.mlp.down_proj",
+            ],
+        ),
+        (
+            "multimodal_without_language_model_wrapper",
+            [
+                "model.vision_tower.layers.0.self_attn.q_proj",
+                "model.audio_encoder.layers.0.mlp.up_proj",
+                "model.layers.0.self_attn.q_proj",
+                "model.layers.0.mlp.down_proj",
+            ],
+            {},
+            False,
+            [
+                "model.layers.0.self_attn.q_proj",
+                "model.layers.0.mlp.down_proj",
+            ],
+        ),
+    ],
+)
+def test_multimodal_lora_text_module_targeting(
+    case_name: str,
+    module_names: list[str],
+    cfg_attrs: dict[str, Any],
+    expect_list: bool,
+    expected_matched: list[str],
+) -> None:
+    import re
+    import types
+
+    utils = _load_script("colab_model_utils.py")
+
+    class _FakeModel:
+        config = types.SimpleNamespace(**cfg_attrs)
+
+        def named_modules(self) -> list[tuple[str, Any]]:
+            return [("", self)] + [(name, object()) for name in module_names]
+
+    target = utils._resolve_lora_target_modules(_FakeModel())
+    if expect_list:
+        assert isinstance(target, list), case_name
+        assert target == list(utils.DEFAULT_LORA_TARGET_MODULES)
+        matched = [n for n in module_names if n.rsplit(".", 1)[-1] in set(target)]
+    else:
+        assert isinstance(target, str), case_name
+        matched = [n for n in module_names if re.fullmatch(target, n)]
+    assert matched == expected_matched, case_name
+    assert not any("vision" in n or "audio" in n for n in matched), case_name
+
+
+@pytest.mark.parametrize(
+    ("lora_r", "lora_alpha", "expected"),
+    [
+        (8, None, (8, 16)),
+        (32, None, (32, 64)),
+        (64, None, (64, 128)),
+        (32, 32, (32, 32)),
+        (64, 128, (64, 128)),
+    ],
+)
+def test_resolve_lora_rank_and_alpha(
+    lora_r: int,
+    lora_alpha: int | None,
+    expected: tuple[int, int],
+) -> None:
+    utils = _load_script("colab_model_utils.py")
+    assert utils._resolve_lora_rank_and_alpha(lora_r, lora_alpha) == expected
+    with pytest.raises(ValueError, match="--lora-r"):
+        utils._resolve_lora_rank_and_alpha(0, 16)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "bos_token", "template_emits_bos", "expected_bos_count"),
+    [
+        ("gemma4_template_with_bos", "<bos>", True, 1),
+        ("template_missing_bos_adds_once", "<bos>", False, 1),
+        ("qwen3_no_bos", None, False, 0),
+    ],
+)
+def test_double_bos_safe_sft_and_dpo_tokenization(
+    case_name: str,
+    bos_token: str | None,
+    template_emits_bos: bool,
+    expected_bos_count: int,
+) -> None:
+    from webnovel_tl.dataset import SFTExample
+
+    sft_mod = _load_script("train_qlora_colab.py")
+    dpo_mod = _load_script("train_dpo_colab.py")
+    bos_id = 2
+
+    class _FakeGemmaOrQwenTok:
+        eos_token = "<eos>"
+
+        def __init__(self) -> None:
+            self.bos_token = bos_token
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = False,
+            enable_thinking: bool = False,
+        ) -> str:
+            prefix = bos_token if (template_emits_bos and bos_token) else ""
+            body = "".join(f"<|turn>{m['role']}\n{m['content']}<turn|>\n" for m in messages)
+            tail = "<|turn>model\n" if add_generation_prompt else ""
+            return f"{prefix}{body}{tail}"
+
+        def __call__(self, text: str, *, add_special_tokens: bool = True) -> dict[str, list[int]]:
+            ids: list[int] = []
+            if add_special_tokens and self.bos_token is not None:
+                ids.append(bos_id)
+            rest = text
+            while self.bos_token and rest.startswith(self.bos_token):
+                ids.append(bos_id)
+                rest = rest[len(self.bos_token) :]
+            ids.extend(1000 + ord(ch) for ch in rest)
+            return {"input_ids": ids}
+
+    tok = _FakeGemmaOrQwenTok()
+
+    # 1. SFT encoding (train_qlora_colab._encode_sft_example)
+    ex = SFTExample(
+        example_id="g4_01",
+        source="v9",
+        system_prompt="SYS",
+        user_prompt="USR",
+        assistant_response="[1] Crisp line.",
+        paragraph_count=1,
+        active_glossary_count=0,
+    )
+    sft_enc = sft_mod._encode_sft_example(tok, ex, thinking_mode=False)
+    assert sft_enc["prompt_ids"].count(bos_id) == expected_bos_count, case_name
+    assert sft_enc["input_ids"].count(bos_id) == expected_bos_count, case_name
+    p_len = len(sft_enc["prompt_ids"])
+    assert sft_enc["input_ids"][:p_len] == sft_enc["prompt_ids"]
+    assert sft_enc["labels"][:p_len] == [-100] * p_len
+    assert sft_enc["labels"][p_len:] == sft_enc["input_ids"][p_len:]
+
+    # 2. DPO non-thinking encoding (train_dpo_colab._encode_dpo_pair)
+    pair = PreferencePair(
+        case_id="g4_dpo",
+        chunk_index=0,
+        system_prompt="SYS",
+        user_prompt="USR",
+        chosen="[1] Good line.",
+        rejected="[1] Weak line.",
+        chosen_reward=85.0,
+        rejected_reward=55.0,
+        rejected_violations=(),
+        thinking_mode=False,
+    )
+    dpo_enc = dpo_mod._encode_dpo_pair(tok, pair, thinking_mode=False)
+    assert dpo_enc["chosen_ids"].count(bos_id) == expected_bos_count, case_name
+    assert dpo_enc["rejected_ids"].count(bos_id) == expected_bos_count, case_name
+    assert dpo_enc["chosen_ids"][: dpo_enc["loss_start_len"]] == dpo_enc["rejected_ids"][: dpo_enc["loss_start_len"]]
+
+    # 3. DPO masked-thinking encoding also preserves single BOS
+    masked_pair = PreferencePair(
+        case_id="g4_dpo_m",
+        chunk_index=0,
+        system_prompt="SYS",
+        user_prompt="USR",
+        chosen="[1] Good line.",
+        rejected="[1] Weak line.",
+        chosen_reward=85.0,
+        rejected_reward=55.0,
+        rejected_violations=(),
+        chosen_reasoning="Brief plan.",
+        rejected_reasoning="Brief plan.",
+        thinking_mode=True,
+        mask_think_loss=True,
+    )
+    dpo_m = dpo_mod._encode_dpo_pair(tok, masked_pair, thinking_mode=True)
+    assert dpo_m["chosen_ids"].count(bos_id) == expected_bos_count, case_name
+    assert dpo_m["rejected_ids"].count(bos_id) == expected_bos_count, case_name
+
+
+def test_list_eos_rollouts_and_shared_colab_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    roll_mod = _load_script("generate_dpo_rollouts_colab.py")
+    utils = _load_script("colab_model_utils.py")
+
+    # List eos_token_id=[1, 106, 50] with Gemma 4 <channel|> token ID (e.g. 50)
+    ids_nat, forced_nat = roll_mod._extract_phase1_reasoning(
+        [10, 11, 50, 106, 1, 0, 0],
+        think_end_id=50,
+        eos_id=[1, 106, 50],
+        pad_id=0,
+    )
+    assert ids_nat == [10, 11]
+    assert forced_nat is False
+
+    ids_forced, forced_flag = roll_mod._extract_phase1_reasoning(
+        [10, 11, 12, 106, 1, 0],
+        think_end_id=50,
+        eos_id=[1, 106],
+        pad_id=0,
+    )
+    assert ids_forced == [10, 11, 12]
+    assert forced_flag is True
+
+    # Pad ID resolution handles list eos_token_id when pad_token_id is None
+    fake_tok = types.SimpleNamespace(pad_token_id=None, eos_token_id=[1, 106, 50])
+    assert utils._resolve_pad_token_id(fake_tok) == 1
+    assert utils._format_eos_token_ids([1, 106, 50], 50) == [1, 106, 50]
+
+    # HF_TOKEN resolution from os.environ
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    assert utils._resolve_hf_token() is None
+    monkeypatch.setenv("HF_TOKEN", "hf_test_token")
+    assert utils._resolve_hf_token() == "hf_test_token"
+
+    # All 4 Colab scripts parse cleanly and share the unified helpers
+    for script_name in (
+        "colab_model_utils.py",
+        "run_ood_colab_eval.py",
+        "train_qlora_colab.py",
+        "generate_dpo_rollouts_colab.py",
+        "train_dpo_colab.py",
+    ):
+        src = (_ROOT / "scripts" / script_name).read_text(encoding="utf-8")
+        ast.parse(src)
+        mod = _load_script(script_name)
+        for attr in (
+            "_load_4bit_model",
+            "_should_add_special_tokens",
+            "_normalize_token_ids",
+            "_resolve_think_end_token_id",
+            "_resolve_hf_token",
+        ):
+            assert hasattr(mod, attr), (script_name, attr)
+
+
+def test_prepare_kbit_model_preserves_bf16_and_enables_checkpointing() -> None:
+    import types
+
+    utils = _load_script("colab_model_utils.py")
+
+    class _FakeParam:
+        def __init__(self, dtype: str) -> None:
+            self.dtype = dtype
+            self.requires_grad = True
+
+    calls: list[tuple[str, Any]] = []
+
+    class _ModernModel:
+        def __init__(self) -> None:
+            self._params = [_FakeParam("bfloat16"), _FakeParam("uint8")]
+
+        def parameters(self) -> list[_FakeParam]:
+            return self._params
+
+        def enable_input_require_grads(self) -> None:
+            calls.append(("enable_input_require_grads", None))
+
+        def activation_checkpointing_enable(self, **kwargs: Any) -> None:
+            calls.append(("activation_checkpointing_enable", kwargs))
+
+    m1 = _ModernModel()
+    out1 = utils._prepare_kbit_model_for_training(m1, use_gradient_checkpointing=True)
+    assert out1 is m1
+    assert all(not p.requires_grad for p in m1._params)
+    # Must NOT upcast frozen bf16 embeddings to fp32
+    assert m1._params[0].dtype == "bfloat16"
+    assert calls == [
+        ("enable_input_require_grads", None),
+        ("activation_checkpointing_enable", {"activation_checkpointing_kwargs": {"use_reentrant": False}}),
+    ]
+
+    # Legacy fallback model without activation_checkpointing_enable
+    legacy_calls: list[str] = []
+    m2 = types.SimpleNamespace(
+        parameters=lambda: [],
+        gradient_checkpointing_enable=lambda **kw: legacy_calls.append(str(kw)),
+    )
+    utils._prepare_kbit_model_for_training(m2, use_gradient_checkpointing=True)
+    assert len(legacy_calls) == 1 and "use_reentrant" in legacy_calls[0]
+
+
+@pytest.mark.parametrize("softcap", [None, 30.0])
+def test_compute_masked_causal_lm_loss_matches_full_ce(softcap: float | None) -> None:
+    import types
+
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    utils = _load_script("colab_model_utils.py")
+    torch.manual_seed(7)
+    vocab, hidden_dim, batch_size, seq_len = 32, 16, 2, 10
+
+    class _FakeBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(vocab, hidden_dim)
+            self.proj = nn.Linear(hidden_dim, hidden_dim)
+
+        def forward(self, input_ids: Any, attention_mask: Any = None, use_cache: bool = False) -> Any:
+            assert use_cache is False
+            return types.SimpleNamespace(last_hidden_state=self.proj(self.emb(input_ids)))
+
+    class _FakeCausalLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = _FakeBackbone()
+            self.lm_head = nn.Linear(hidden_dim, vocab, bias=False)
+            self.config = types.SimpleNamespace(
+                get_text_config=lambda: types.SimpleNamespace(final_logit_softcapping=softcap)
+            )
+
+    lm = _FakeCausalLM()
+    input_ids = torch.randint(0, vocab, (batch_size, seq_len))
+    attention_mask = torch.ones_like(input_ids)
+    labels = input_ids.clone()
+    labels[:, :6] = -100  # mask 60% prompt tokens
+
+    # Reference full-sequence causal LM loss
+    full_hidden = lm.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).last_hidden_state
+    full_logits = lm.lm_head(full_hidden)
+    if softcap is not None:
+        full_logits = torch.tanh(full_logits / softcap) * softcap
+    ref_mean = F.cross_entropy(
+        full_logits[:, :-1, :].reshape(-1, vocab).float(),
+        labels[:, 1:].reshape(-1),
+        ignore_index=-100,
+        reduction="mean",
+    )
+
+    masked_mean = utils._compute_masked_causal_lm_loss(
+        lm, {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
+    )
+    assert masked_mean is not None
+    assert torch.allclose(masked_mean, ref_mean, atol=1e-5)
+
+    active_count = int(labels[:, 1:].ne(-100).sum().item())
+    masked_with_n = utils._compute_masked_causal_lm_loss(
+        lm,
+        {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels},
+        num_items_in_batch=active_count,
+    )
+    assert masked_with_n is not None
+    assert torch.allclose(masked_with_n, ref_mean, atol=1e-5)
+
+    # Graceful fallback when lm_head is absent
+    assert utils._compute_masked_causal_lm_loss(types.SimpleNamespace(), {"input_ids": input_ids, "labels": labels}) is None
+
+
+@pytest.mark.parametrize("softcap", [None, 30.0])
+def test_dpo_sequence_logprob_completion_slice_matches_full(softcap: float | None) -> None:
+    import types
+
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    dpo_mod = _load_script("train_dpo_colab.py")
+    sft_mod = _load_script("train_qlora_colab.py")
+
+    # Verify --init-adapter flag exists on train_qlora_colab.py
+    parsed = sft_mod._build_arg_parser().parse_args(["--init-adapter", "/tmp/stage1_adapter"])
+    assert parsed.init_adapter == "/tmp/stage1_adapter"
+
+    torch.manual_seed(11)
+    vocab, hidden_dim, seq_len, prompt_len = 24, 12, 10, 6
+
+    class _FakeBackbone(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(vocab, hidden_dim)
+            self.proj = nn.Linear(hidden_dim, hidden_dim)
+
+        def forward(self, input_ids: Any, use_cache: bool = False) -> Any:
+            assert use_cache is False
+            return types.SimpleNamespace(last_hidden_state=self.proj(self.emb(input_ids)))
+
+    class _FakeLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = _FakeBackbone()
+            self.lm_head = nn.Linear(hidden_dim, vocab, bias=False)
+            self.config = types.SimpleNamespace(
+                get_text_config=lambda: types.SimpleNamespace(final_logit_softcapping=softcap)
+            )
+
+    lm = _FakeLM()
+    input_ids = torch.randint(0, vocab, (1, seq_len))
+
+    full_hidden = lm.model(input_ids=input_ids, use_cache=False).last_hidden_state
+    full_logits = lm.lm_head(full_hidden)
+    if softcap is not None:
+        full_logits = torch.tanh(full_logits / softcap) * softcap
+    ref_lp = F.log_softmax(full_logits[:, prompt_len - 1 : -1, :].float(), dim=-1)
+    ref_sum = ref_lp.gather(-1, input_ids[:, prompt_len:].unsqueeze(-1)).squeeze(-1).sum()
+
+    sliced_sum = dpo_mod._sequence_logprob(lm, input_ids, prompt_len)
+    assert torch.allclose(sliced_sum, ref_sum, atol=1e-5)
+
+
+def test_score_dpo_rollouts_general_prose_cache_and_min_chosen(tmp_path: Path) -> None:
+    mod = _load_script("score_dpo_rollouts.py")
+
+    assert mod.parse_domain_rubrics(["idiom_prose=general_prose", "aihub_drama=standard"]) == {
+        "idiom_prose": "general_prose",
+        "aihub_drama": "standard",
+    }
+    with pytest.raises(ValueError, match="mode must be one of"):
+        mod.parse_domain_rubrics(["idiom_prose=invalid_mode"])
+    assert mod.parse_domain_floats(["idiom_prose=72.5"], flag_name="--domain-min-chosen-reward") == {
+        "idiom_prose": 72.5
+    }
+
+    calls: list[list[str]] = []
+
+    class _FakeGeneralJudge:
+        def decide(self, input_text: str, questions: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+            calls.append(sorted(questions.keys()))
+            if "PROHIBITED_TRIGGER" in input_text:
+                raise RuntimeError("PROHIBITED_CONTENT: input blocked")
+            if "quietly struck" in input_text:
+                return {
+                    "meaning_idiom_fidelity": {"type": "score", "score": 3.5},
+                    "natural_english_fluency": {"type": "score", "score": 3.5},
+                    "completeness_no_hallucination": {"type": "noul", "noul": 0.95},
+                }
+            return {
+                "meaning_idiom_fidelity": {"type": "score", "score": 1.5},
+                "natural_english_fluency": {"type": "score", "score": 2.0},
+                "completeness_no_hallucination": {"type": "noul", "noul": 0.60},
+            }
+
+    rec = {
+        "case_id": "v9dpo_idiom_00001",
+        "chunk_index": 0,
+        "domain": "idiom_prose",
+        "source_paragraphs": ["그는 겉으로는 웃었지만 속으로는 칼을 갈았다."],
+        "prev_tail": [],
+        "glossary": [],
+        "prev_summary": "",
+        "source_lang": "ko",
+        "genre": "idiomatic_prose",
+        "rollouts": [
+            {"raw_answer": "[1] He smiled on the outside while quietly struck by vengeance inside."},
+            {"raw_answer": "[1] He laughed outside and sharpened a kitchen knife inside."},
+            {"raw_answer": "[1] PROHIBITED_TRIGGER text."},
+        ],
+    }
+
+    cache_out: dict[Any, dict[str, Any]] = {}
+    pair, st = mod.score_prompt_rollouts(
+        rec,
+        judge_backend=_FakeGeneralJudge(),
+        thinking_mode=False,
+        concise_thinking_hint=False,
+        min_margin=6.0,
+        min_chosen_reward=70.0,
+        rubric_mode="general_prose",
+        cache_out=cache_out,
+    )
+    assert pair is not None
+    assert pair.chosen_reward >= 70.0
+    assert st["rubric_mode"] == "general_prose"
+    assert st["blocked_rollouts"] == 1
+    assert st["cache_misses"] == 3
+    assert len(calls) == 3
+    assert all(
+        q == ["completeness_no_hallucination", "meaning_idiom_fidelity", "natural_english_fluency"]
+        for q in calls
+    )
+
+    # Save cache and confirm zero passage text is persisted
+    cache_path = tmp_path / "dpo_scores_cache.jsonl"
+    mod.save_rollout_score_cache(cache_path, cache_out)
+    cache_raw = cache_path.read_text(encoding="utf-8")
+    assert "겉으로는" not in cache_raw
+    assert "kitchen knife" not in cache_raw
+    assert "quietly struck" not in cache_raw
+
+    # Offline CLI re-thresholding ($0): no .env / no API calls when cache hits 100%
+    rollouts_path = tmp_path / "rollouts.jsonl"
+    rollouts_path.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+    out_strict = tmp_path / "strict_pairs.jsonl"
+    sum_strict = tmp_path / "strict_summary.json"
+    rc = mod.main(
+        [
+            "--rollouts-jsonl",
+            str(rollouts_path),
+            "--output-jsonl",
+            str(out_strict),
+            "--summary-json",
+            str(sum_strict),
+            "--scores-jsonl",
+            str(cache_path),
+            "--domain-rubric",
+            "idiom_prose=general_prose",
+            "--min-margin",
+            "6.0",
+            "--min-chosen-reward",
+            "95.0",
+            "--env-file",
+            str(tmp_path / "nonexistent.env"),
+        ]
+    )
+    assert rc == 0
+    s_obj = json.loads(sum_strict.read_text(encoding="utf-8"))
+    assert s_obj["judge_model"] == "cache_only"
+    assert s_obj["judge_requests"] == 0
+    assert s_obj["cache_hits"] == 3
+    assert s_obj["cache_misses"] == 0
+    assert s_obj["pairs_kept"] == 0
+    assert s_obj["dropped_low_chosen_prompts"] == 1
+
+
+def test_build_v9_dpo_prompts_disjointness_and_idiom_exclusion() -> None:
+    src = (_ROOT / "scripts" / "build_v9_dpo_prompts.py").read_text(encoding="utf-8")
+    ast.parse(src)
+    mod = _load_script("build_v9_dpo_prompts.py")
+
+    sft_norms = {"이미 학습된 문장입니다."}
+    holdout_norm = {"홀드아웃 문장입니다."}
+    holdout_subs = ["홀드아웃 문장입니다."]
+    seen: set[str] = set()
+
+    # 1. Unseen tail chunks skip SFT, holdout, and empty prev_tail
+    translated_recs = [
+        {
+            "bucket": "local_murim",
+            "scene_id": "m_001",
+            "genre": "murim",
+            "chunks": [
+                {
+                    "chunk_index": 0,
+                    "source_paragraphs": ["첫 번째 청크 문장 하나.", "첫 번째 청크 문장 둘."],
+                    "prev_tail": [],
+                },
+                {
+                    "chunk_index": 1,
+                    "source_paragraphs": ["이미 학습된 문장입니다.", "다른 무림 문장입니다."],
+                    "prev_tail": ["Previous line one."],
+                },
+                {
+                    "chunk_index": 2,
+                    "source_paragraphs": ["새로운 무림 문장 하나입니다.", "새로운 무림 문장 둘입니다."],
+                    "prev_tail": ["The sword gleamed in the rain."],
+                },
+            ],
+        }
+    ]
+    murim_tail = mod.select_unseen_tail_chunks(
+        translated_recs,
+        bucket="local_murim",
+        target=1,
+        sft_norms=sft_norms,
+        holdout_norm=holdout_norm,
+        holdout_subs=holdout_subs,
+        domain_glossary=(),
+        seen_norms=seen,
+    )
+    assert len(murim_tail) == 1
+    assert murim_tail[0][0].chunk_index == 2
+    assert murim_tail[0][0].prev_tail == ("The sword gleamed in the rain.",)
+
+    # 2. Mid-slice idioms exclude both tail idioms and holdout-matched idioms
+    rows = []
+    # head[:2] (skipped by start_row=2)
+    rows.append({"source_language": "Korean", "target_language": "English", "idiom": "head_id", "sentence": "머리 구간의 문장입니다 아주 길어요."})
+    rows.append({"source_language": "Korean", "target_language": "English", "idiom": "head_id2", "sentence": "머리 구간의 두번째 문장입니다 아주 길어요."})
+    # mid[2:6]
+    rows.append({"source_language": "Korean", "target_language": "English", "idiom": "leaked_tail", "sentence": "이 문장은 꼬리 관용구와 겹칩니다 아주 길어요."})
+    rows.append({"source_language": "Korean", "target_language": "English", "idiom": "clean_a", "sentence": "깨끗한 첫 번째 관용구 예문입니다 아주 자연스럽죠."})
+    rows.append({"source_language": "Korean", "target_language": "English", "idiom": "clean_b", "sentence": "깨끗한 두 번째 관용구 예문입니다 아주 자연스럽죠."})
+    rows.append({"source_language": "Korean", "target_language": "English", "idiom": "clean_c", "sentence": "깨끗한 세 번째 관용구 예문입니다 아주 자연스럽죠."})
+    # tail[6:]
+    rows.append({"source_language": "Korean", "target_language": "English", "idiom": "leaked_tail", "sentence": "꼬리 홀드아웃 예문입니다 아주 길어요."})
+
+    idiom_prompts = mod.select_mid_idiom_prompts(
+        rows,
+        target=1,
+        sft_norms=sft_norms,
+        holdout_norm=holdout_norm,
+        holdout_subs=holdout_subs,
+        domain_glossary=(),
+        seen_norms=seen,
+        start_row=2,
+        end_row=6,
+        chunk_size=2,
+    )
+    assert len(idiom_prompts) == 1
+    assert idiom_prompts[0][1] == "idiom_prose"
+    joined = " ".join(idiom_prompts[0][0].source_paragraphs)
+    assert "꼬리 관용구" not in joined
+    assert "머리 구간" not in joined
+
+
+

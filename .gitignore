@@ -1,0 +1,32 @@
+# Private datasets and local samples (never commit raw/translated novels)
+data/**
+!data/README.md
+
+# Model weights, checkpoints, training runs, and exports
+models/
+checkpoints/
+outputs/
+runs/
+artifacts/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.epub
+
+# Secrets and environment
+.env
+.env.*
+.venv/
+venv/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+dist/
+build/
+*.egg-info/

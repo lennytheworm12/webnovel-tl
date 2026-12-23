@@ -1,0 +1,349 @@
+{
+  "opus_samples": 50,
+  "mtl_report": {
+    "case_id": "ko_webnovel_stress_v1",
+    "track": "mtl",
+    "segment_count": 24,
+    "evaluated_count": 24,
+    "chrf_pp": 42.6,
+    "glossary": {
+      "matched_hits": 5,
+      "total_hits": 20,
+      "adherence_rate": 0.25,
+      "missed": [
+        {
+          "segment_index": 0,
+          "source": "선협",
+          "expected_target": "xianxia"
+        },
+        {
+          "segment_index": 1,
+          "source": "표국",
+          "expected_target": "escort agency"
+        },
+        {
+          "segment_index": 2,
+          "source": "괴인",
+          "expected_target": "eccentric"
+        },
+        {
+          "segment_index": 6,
+          "source": "내공",
+          "expected_target": "internal energy"
+        },
+        {
+          "segment_index": 7,
+          "source": "무림맹",
+          "expected_target": "Murim Alliance"
+        },
+        {
+          "segment_index": 9,
+          "source": "영역",
+          "expected_target": "Spirit Zone"
+        },
+        {
+          "segment_index": 10,
+          "source": "상태창",
+          "expected_target": "Status Window"
+        },
+        {
+          "segment_index": 14,
+          "source": "표국",
+          "expected_target": "escort agency"
+        },
+        {
+          "segment_index": 20,
+          "source": "괴인",
+          "expected_target": "eccentric"
+        },
+        {
+          "segment_index": 20,
+          "source": "마탑",
+          "expected_target": "Magic Tower"
+        },
+        {
+          "segment_index": 20,
+          "source": "회귀",
+          "expected_target": "regression"
+        },
+        {
+          "segment_index": 21,
+          "source": "영역",
+          "expected_target": "Spirit Zone"
+        },
+        {
+          "segment_index": 21,
+          "source": "내공",
+          "expected_target": "internal energy"
+        },
+        {
+          "segment_index": 22,
+          "source": "도객",
+          "expected_target": "saber master"
+        },
+        {
+          "segment_index": 23,
+          "source": "선협",
+          "expected_target": "xianxia"
+        }
+      ]
+    },
+    "detectors": {
+      "hanja_source_count": 3,
+      "hanja_paren_leak_count": 3,
+      "literal_sfx_count": 2,
+      "dangling_conjunction_count": 3,
+      "untranslated_cjk_count": 2,
+      "repetition_loop_count": 0
+    },
+    "by_tag": [
+      {
+        "tag": "formatting_sfx",
+        "count": 6,
+        "chrf_pp": 46.17
+      },
+      {
+        "tag": "glossary_consistency",
+        "count": 11,
+        "chrf_pp": 42.55
+      },
+      {
+        "tag": "idiom_literal",
+        "count": 5,
+        "chrf_pp": 36.3
+      },
+      {
+        "tag": "omission_hallucination",
+        "count": 2,
+        "chrf_pp": 39.85
+      },
+      {
+        "tag": "pronoun_subject",
+        "count": 3,
+        "chrf_pp": 49.11
+      },
+      {
+        "tag": "prose_stiffness",
+        "count": 8,
+        "chrf_pp": 36.59
+      },
+      {
+        "tag": "speech_level",
+        "count": 3,
+        "chrf_pp": 51.73
+      }
+    ]
+  },
+  "models": [
+    {
+      "model_id": "gemini-4-hydrogen",
+      "wall_seconds": 78.67,
+      "requests": 11,
+      "input_tokens": 5822,
+      "output_tokens": 1416,
+      "total_tokens": 20900,
+      "stress_report": {
+        "case_id": "ko_webnovel_stress_v1",
+        "track": "candidate",
+        "segment_count": 24,
+        "evaluated_count": 24,
+        "chrf_pp": 60.01,
+        "glossary": {
+          "matched_hits": 20,
+          "total_hits": 20,
+          "adherence_rate": 1.0,
+          "missed": []
+        },
+        "detectors": {
+          "hanja_source_count": 3,
+          "hanja_paren_leak_count": 0,
+          "literal_sfx_count": 0,
+          "dangling_conjunction_count": 0,
+          "untranslated_cjk_count": 0,
+          "repetition_loop_count": 0
+        },
+        "by_tag": [
+          {
+            "tag": "formatting_sfx",
+            "count": 6,
+            "chrf_pp": 59.51
+          },
+          {
+            "tag": "glossary_consistency",
+            "count": 11,
+            "chrf_pp": 63.35
+          },
+          {
+            "tag": "idiom_literal",
+            "count": 5,
+            "chrf_pp": 46.61
+          },
+          {
+            "tag": "omission_hallucination",
+            "count": 2,
+            "chrf_pp": 73.16
+          },
+          {
+            "tag": "pronoun_subject",
+            "count": 3,
+            "chrf_pp": 51.28
+          },
+          {
+            "tag": "prose_stiffness",
+            "count": 8,
+            "chrf_pp": 56.55
+          },
+          {
+            "tag": "speech_level",
+            "count": 3,
+            "chrf_pp": 76.35
+          }
+        ]
+      },
+      "stress_warnings": [],
+      "opus_chrf_pp": 35.28,
+      "opus_warnings": []
+    },
+    {
+      "model_id": "gemini-4-neon",
+      "wall_seconds": 148.53,
+      "requests": 11,
+      "input_tokens": 5814,
+      "output_tokens": 1400,
+      "total_tokens": 24637,
+      "stress_report": {
+        "case_id": "ko_webnovel_stress_v1",
+        "track": "candidate",
+        "segment_count": 24,
+        "evaluated_count": 24,
+        "chrf_pp": 60.94,
+        "glossary": {
+          "matched_hits": 20,
+          "total_hits": 20,
+          "adherence_rate": 1.0,
+          "missed": []
+        },
+        "detectors": {
+          "hanja_source_count": 3,
+          "hanja_paren_leak_count": 0,
+          "literal_sfx_count": 0,
+          "dangling_conjunction_count": 0,
+          "untranslated_cjk_count": 0,
+          "repetition_loop_count": 0
+        },
+        "by_tag": [
+          {
+            "tag": "formatting_sfx",
+            "count": 6,
+            "chrf_pp": 60.56
+          },
+          {
+            "tag": "glossary_consistency",
+            "count": 11,
+            "chrf_pp": 59.82
+          },
+          {
+            "tag": "idiom_literal",
+            "count": 5,
+            "chrf_pp": 51.99
+          },
+          {
+            "tag": "omission_hallucination",
+            "count": 2,
+            "chrf_pp": 68.32
+          },
+          {
+            "tag": "pronoun_subject",
+            "count": 3,
+            "chrf_pp": 53.54
+          },
+          {
+            "tag": "prose_stiffness",
+            "count": 8,
+            "chrf_pp": 58.67
+          },
+          {
+            "tag": "speech_level",
+            "count": 3,
+            "chrf_pp": 75.93
+          }
+        ]
+      },
+      "stress_warnings": [],
+      "opus_chrf_pp": 34.21,
+      "opus_warnings": []
+    }
+  ],
+  "spotlight": [
+    {
+      "index": 0,
+      "raw": "한도진은 선협 이야기를 꿈꿨지만, 현실이 이토록 가혹할 줄은 몰랐다.",
+      "mtl": "Han Do-jin dreamed of a martial arts story, not imagining reality would be this harsh.",
+      "human": "Han Do-jin had dreamed of stepping into a xianxia tale, never expecting the reality to be so brutal.",
+      "candidates": {
+        "gemini-4-hydrogen": "Han Do-jin had dreamed of xianxia tales, yet he had never imagined reality would be this harsh.",
+        "gemini-4-neon": "Han Do-jin had dreamed of xianxia tales, yet he never imagined reality could be so harsh."
+      }
+    },
+    {
+      "index": 2,
+      "raw": "북쪽 능선 너머로 검을 탄 채 구름을 가르는 괴인이 나타났다는 소문이 돌았다.",
+      "mtl": "Rumor said a monster appeared over the northern hill, wielding a sword and flying in the clouds.",
+      "human": "Rumors claimed an eccentric had been glimpsed beyond the northern ridge, riding a flying sword across the clouds.",
+      "candidates": {
+        "gemini-4-hydrogen": "Rumors circulated that an eccentric riding a sword and parting the clouds had appeared beyond the northern ridge.",
+        "gemini-4-neon": "Rumors spread that an eccentric had appeared beyond the northern ridge, riding a sword and parting the clouds."
+      }
+    },
+    {
+      "index": 3,
+      "raw": "\"어머, 서 할아버지. 아침부터 벌써 약재를 달이셨어요?\"",
+      "mtl": "\"Oh dear, Mr. Seo. Did you already boil medicine in the morning?\"",
+      "human": "\"Oh my, Grandfather Seo. Did you already brew the tonic this morning?\"",
+      "candidates": {
+        "gemini-4-hydrogen": "\"Oh my, Grandfather Seo. Are you already brewing medicinal herbs so early in the morning?\"",
+        "gemini-4-neon": "\"Oh my, Grandfather Seo. Have you already been brewing medicinal herbs this early in the morning?\""
+      }
+    },
+    {
+      "index": 4,
+      "raw": "\"아이고, 두야…. 새벽부터 결계가 왜 또 난리람?\"",
+      "mtl": "\"Oh my, Du-ya... Why did the barrier go wild again at dawn?\"",
+      "human": "\"Ugh, my head... Why did the barrier flare up again at dawn?\"",
+      "candidates": {
+        "gemini-4-hydrogen": "\"Oh, my aching head…. Why is the barrier acting up again at the crack of dawn?\"",
+        "gemini-4-neon": "\"Oh, my aching head… Why has the barrier been acting up again since dawn?\""
+      }
+    },
+    {
+      "index": 5,
+      "raw": "이것이 정말 노인들이 전설로만 속삭이던 회귀(回歸)란 말인가?",
+      "mtl": "Could this be the return (regression) that old elders whispered in legends?",
+      "human": "Could this really be the regression the old elders whispered about in legends?",
+      "candidates": {
+        "gemini-4-hydrogen": "Could this really be the regression the elders had only whispered about in legends?",
+        "gemini-4-neon": "Could this truly be the regression that the elders only ever whispered of in legends?"
+      }
+    },
+    {
+      "index": 9,
+      "raw": "차분히 눈을 감은 채, 영역을 펼쳐 안마당을 훑어보았다.",
+      "mtl": "He closed his eyes calmly and swept the yard with his domain.",
+      "human": "Closing her eyes calmly, she swept the courtyard with her Spirit Zone.",
+      "candidates": {
+        "gemini-4-hydrogen": "Calmly closing his eyes, he unfurled his Spirit Zone and swept it across the inner courtyard.",
+        "gemini-4-neon": "Calmly closing his eyes, he unfurled his Spirit Zone and swept it across the inner courtyard."
+      }
+    },
+    {
+      "index": 11,
+      "raw": "오싹! 고요하던 안마당에 순식간에 음산한 한기가 스며들었다.",
+      "mtl": "Shiver! The quiet yard suddenly became dark and cold.",
+      "human": "A sudden chill ran down his spine as the silent courtyard darkened.",
+      "candidates": {
+        "gemini-4-hydrogen": "A sudden, spine-tingling chill struck him as an eerie cold seeped into the once-quiet inner courtyard in an instant.",
+        "gemini-4-neon": "A sudden shudder ran down his spine as an eerie chill permeated the quiet courtyard in an instant."
+      }
+    }
+  ]
+}

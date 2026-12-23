@@ -1,0 +1,136 @@
+{
+  "base_model": "Qwen/Qwen3-4B",
+  "hf_mix": "literary_v2",
+  "repetition_penalty": 1.08,
+  "env": {
+    "gpu_name": "NVIDIA L4",
+    "cuda_version": "13.0",
+    "torch_version": "2.14.1+cu130",
+    "transformers_version": "5.27.1",
+    "compute_dtype": "torch.bfloat16"
+  },
+  "hf_dataset_used": "literary_v2:Bryan35406/nykh:56x2,Bryan35406/high-water-mark:10x2,msarmi9/korean-english-multitarget-ted-talks-task:100,sentence-transformers/parallel-sentences-opensubtitles:80",
+  "train_examples": 381,
+  "train_seconds": 869.88,
+  "train_metrics": {
+    "train_runtime": 869.4345,
+    "train_samples_per_second": 0.876,
+    "train_steps_per_second": 0.055,
+    "total_flos": 1.390005168546816e+16,
+    "train_loss": 1.5548857847849529,
+    "epoch": 2.0
+  },
+  "stress_report": {
+    "case_id": "ko_webnovel_stress_v1",
+    "track": "candidate",
+    "segment_count": 24,
+    "evaluated_count": 24,
+    "chrf_pp": 43.43,
+    "glossary": {
+      "matched_hits": 20,
+      "total_hits": 20,
+      "adherence_rate": 1.0,
+      "missed": []
+    },
+    "detectors": {
+      "hanja_source_count": 3,
+      "hanja_paren_leak_count": 1,
+      "literal_sfx_count": 0,
+      "dangling_conjunction_count": 0,
+      "untranslated_cjk_count": 1,
+      "repetition_loop_count": 0
+    },
+    "by_tag": [
+      {
+        "tag": "formatting_sfx",
+        "count": 6,
+        "chrf_pp": 42.54
+      },
+      {
+        "tag": "glossary_consistency",
+        "count": 11,
+        "chrf_pp": 45.9
+      },
+      {
+        "tag": "idiom_literal",
+        "count": 5,
+        "chrf_pp": 37.79
+      },
+      {
+        "tag": "omission_hallucination",
+        "count": 2,
+        "chrf_pp": 57.64
+      },
+      {
+        "tag": "pronoun_subject",
+        "count": 3,
+        "chrf_pp": 51.03
+      },
+      {
+        "tag": "prose_stiffness",
+        "count": 8,
+        "chrf_pp": 41.18
+      },
+      {
+        "tag": "speech_level",
+        "count": 3,
+        "chrf_pp": 40.66
+      }
+    ]
+  },
+  "repetition_loop_count": 0,
+  "stress_warnings": [],
+  "opus_chrf_pp": 31.78,
+  "opus_warnings": [],
+  "spotlight": [
+    {
+      "index": 0,
+      "raw": "한도진은 선협 이야기를 꿈꿨지만, 현실이 이토록 가혹할 줄은 몰랐다.",
+      "mtl": "Han Do-jin dreamed of a martial arts story, not imagining reality would be this harsh.",
+      "human": "Han Do-jin had dreamed of stepping into a xianxia tale, never expecting the reality to be so brutal.",
+      "candidate": "Han Do-jin had dreamed of xianxia, but he had never imagined reality would be this cruel."
+    },
+    {
+      "index": 2,
+      "raw": "북쪽 능선 너머로 검을 탄 채 구름을 가르는 괴인이 나타났다는 소문이 돌았다.",
+      "mtl": "Rumor said a monster appeared over the northern hill, wielding a sword and flying in the clouds.",
+      "human": "Rumors claimed an eccentric had been glimpsed beyond the northern ridge, riding a flying sword across the clouds.",
+      "candidate": "A rumor spread that an eccentric carrying a blade had cut through clouds on the northern ridge."
+    },
+    {
+      "index": 3,
+      "raw": "\"어머, 서 할아버지. 아침부터 벌써 약재를 달이셨어요?\"",
+      "mtl": "\"Oh dear, Mr. Seo. Did you already boil medicine in the morning?\"",
+      "human": "\"Oh my, Grandfather Seo. Did you already brew the tonic this morning?\"",
+      "candidate": "\"Oh dear, Master Seo. You've already brewed your herbs before dawn.\""
+    },
+    {
+      "index": 4,
+      "raw": "\"아이고, 두야…. 새벽부터 결계가 왜 또 난리람?\"",
+      "mtl": "\"Oh my, Du-ya... Why did the barrier go wild again at dawn?\"",
+      "human": "\"Ugh, my head... Why did the barrier flare up again at dawn?\"",
+      "candidate": "\"Oh dear, two years ago... why is the barrier causing trouble again?\""
+    },
+    {
+      "index": 5,
+      "raw": "이것이 정말 노인들이 전설로만 속삭이던 회귀(回歸)란 말인가?",
+      "mtl": "Could this be the return (regression) that old elders whispered in legends?",
+      "human": "Could this really be the regression the old elders whispered about in legends?",
+      "candidate": "Is this really what the old people called regression (回歸)?"
+    },
+    {
+      "index": 9,
+      "raw": "차분히 눈을 감은 채, 영역을 펼쳐 안마당을 훑어보았다.",
+      "mtl": "He closed his eyes calmly and swept the yard with his domain.",
+      "human": "Closing her eyes calmly, she swept the courtyard with her Spirit Zone.",
+      "candidate": "Calmly closing his eyes, he expanded his spirit zone to scan the courtyard."
+    },
+    {
+      "index": 11,
+      "raw": "오싹! 고요하던 안마당에 순식간에 음산한 한기가 스며들었다.",
+      "mtl": "Shiver! The quiet yard suddenly became dark and cold.",
+      "human": "A sudden chill ran down his spine as the silent courtyard darkened.",
+      "candidate": "Oh dear! A chill seeped into the courtyard at once, making it suddenly eerie."
+    }
+  ]
+}
