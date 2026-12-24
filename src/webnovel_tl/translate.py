@@ -435,6 +435,97 @@ def translate_paragraphs(
         else []
     )
 
+    batch_draft_fn = getattr(backend, "complete_batch", None)
+    if config.rolling_tail_paragraphs == 0 and len(chunks) > 1 and callable(batch_draft_fn):
+        chunk_glossaries = [filter_active_glossary(glossary, chunk) for _, chunk in chunks]
+        draft_prompts = [
+            build_translation_messages(
+                chunk,
+                active_glossary=active_glossary,
+                prev_summary=prev_summary,
+                rolling_tail=(),
+                source_lang=config.source_lang,
+                genre=config.genre,
+                concise_thinking_hint=config.concise_thinking_hint,
+            )
+            for (_, chunk), active_glossary in zip(chunks, chunk_glossaries)
+        ]
+        raw_responses = list(batch_draft_fn(draft_prompts))
+        if len(raw_responses) != len(chunks):
+            raise RuntimeError(
+                f"complete_batch returned {len(raw_responses)} response(s) for {len(chunks)} chunk(s)"
+            )
+
+        parsed_chunks: list[tuple[str, ...]] = []
+        for chunk_idx, ((_, chunk), raw_response) in enumerate(zip(chunks, raw_responses)):
+            chunk_translations, chunk_warnings = parse_numbered_translation(
+                raw_response, len(chunk)
+            )
+            for warning in chunk_warnings:
+                warnings.append(f"Chunk {chunk_idx}: {warning}")
+            parsed_chunks.append(chunk_translations)
+
+        if config.enable_refine:
+            effective_refine_backend = refine_backend or backend
+            refine_prompts = []
+            for (_, chunk), active_glossary, chunk_translations in zip(
+                chunks, chunk_glossaries, parsed_chunks
+            ):
+                issues = collect_draft_issues(
+                    chunk,
+                    chunk_translations,
+                    active_glossary,
+                    prev_tail=(),
+                )
+                refine_prompts.append(
+                    build_refinement_messages(
+                        chunk,
+                        chunk_translations,
+                        active_glossary=active_glossary,
+                        prev_summary=prev_summary,
+                        rolling_tail=(),
+                        source_lang=config.source_lang,
+                        genre=config.genre,
+                        concise_thinking_hint=config.refine_concise_thinking_hint,
+                        draft_issues=issues,
+                    )
+                )
+            batch_refine_fn = getattr(effective_refine_backend, "complete_batch", None)
+            if callable(batch_refine_fn):
+                ref_raw_list = list(batch_refine_fn(refine_prompts))
+                if len(ref_raw_list) != len(chunks):
+                    raise RuntimeError(
+                        f"refine complete_batch returned {len(ref_raw_list)} response(s) for {len(chunks)} chunk(s)"
+                    )
+            else:
+                ref_raw_list = [
+                    effective_refine_backend.complete(ref_sys, ref_user)
+                    for ref_sys, ref_user in refine_prompts
+                ]
+            for chunk_idx, ((_, chunk), chunk_translations, ref_raw) in enumerate(
+                zip(chunks, parsed_chunks, ref_raw_list)
+            ):
+                ref_translations, ref_warnings = parse_numbered_translation(ref_raw, len(chunk))
+                dropped_line = any(
+                    orig.strip() and not ref.strip()
+                    for orig, ref in zip(chunk_translations, ref_translations)
+                )
+                if not ref_warnings and not dropped_line:
+                    parsed_chunks[chunk_idx] = ref_translations
+                else:
+                    reason = "; ".join(ref_warnings) if ref_warnings else "empty refined line(s)"
+                    warnings.append(f"Chunk {chunk_idx} (refine fallback): {reason}")
+
+        for chunk_translations in parsed_chunks:
+            all_translations.extend(chunk_translations)
+
+        assert len(all_translations) == len(paragraphs)
+        return TranslationResult(
+            translations=tuple(all_translations),
+            chunk_count=len(chunks),
+            warnings=tuple(warnings),
+        )
+
     for chunk_idx, (_, chunk) in enumerate(chunks):
         active_glossary = filter_active_glossary(glossary, chunk)
         system_prompt, user_prompt = build_translation_messages(

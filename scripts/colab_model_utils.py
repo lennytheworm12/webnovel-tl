@@ -3,9 +3,33 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 import re
 from typing import Any, Sequence
+
+VALID_INFERENCE_PRECISIONS: frozenset[str] = frozenset({"auto", "bf16", "fp16", "4bit"})
+
+_PARAM_BILLIONS_RE = re.compile(r"(?:^|[-_/])(\d+(?:\.\d+)?)\s*[bB](?:$|[-_/])")
+_EDGE_PARAM_FOOTPRINT_B: tuple[tuple[re.Pattern[str], float], ...] = (
+    # Gemma 4 E-series models carry per-layer embedding tables (~7.5B total for E4B, ~4.5B for E2B).
+    (re.compile(r"(?:^|[-_/])e4b(?:$|[-_/])", re.IGNORECASE), 8.0),
+    (re.compile(r"(?:^|[-_/])e2b(?:$|[-_/])", re.IGNORECASE), 5.0),
+)
+
+
+@dataclass(frozen=True)
+class InferencePlan:
+    """Resolved GPU precision, adapter-merge policy, and batch sizing for inference."""
+
+    precision: str
+    use_4bit: bool
+    merge_adapter: bool
+    max_total_sequences: int
+    prompt_batch_size: int
+    est_params_b: float | None
+    est_weights_gb: float
+    total_vram_gb: float
 
 DEFAULT_LORA_TARGET_MODULES: tuple[str, ...] = (
     "q_proj",
@@ -160,16 +184,16 @@ def _tokenize_prompt_and_full(
     return prompt_ids, full_ids
 
 
-def _load_4bit_model(
+def _load_pretrained_causal_lm(
     model_id: str,
     *,
-    quantization_config: Any,
     compute_dtype: Any,
+    quantization_config: Any = None,
     revision: str | None = None,
     hf_token: str | None = None,
     trust_remote_code: bool = False,
 ) -> Any:
-    """Load 4-bit causal LM, falling back across image-text and multimodal auto loaders."""
+    """Load a causal/multimodal LM in full or quantized precision with loader fallback."""
     import transformers
 
     loader_names = (
@@ -185,11 +209,13 @@ def _load_4bit_model(
 
     base_kwargs: dict[str, Any] = {
         "revision": revision,
-        "quantization_config": quantization_config,
         "device_map": "auto",
         "token": hf_token,
         "trust_remote_code": trust_remote_code,
     }
+    if quantization_config is not None:
+        base_kwargs["quantization_config"] = quantization_config
+
     last_err: ValueError | None = None
     for idx, (loader_name, loader_cls) in enumerate(candidates):
         try:
@@ -213,6 +239,195 @@ def _load_4bit_model(
     if last_err is not None:
         raise last_err
     raise RuntimeError("No transformers AutoModel loader classes available")
+
+
+def _load_4bit_model(
+    model_id: str,
+    *,
+    quantization_config: Any,
+    compute_dtype: Any,
+    revision: str | None = None,
+    hf_token: str | None = None,
+    trust_remote_code: bool = False,
+) -> Any:
+    """Load 4-bit causal LM, falling back across image-text and multimodal auto loaders."""
+    return _load_pretrained_causal_lm(
+        model_id,
+        compute_dtype=compute_dtype,
+        quantization_config=quantization_config,
+        revision=revision,
+        hf_token=hf_token,
+        trust_remote_code=trust_remote_code,
+    )
+
+
+def _estimate_model_params_billions(model_id: str) -> float | None:
+    """Estimate total memory-resident parameter count (in billions) from a Hugging Face model ID."""
+    text = str(model_id or "").strip()
+    if not text:
+        return None
+    for pattern, footprint_b in _EDGE_PARAM_FOOTPRINT_B:
+        if pattern.search(text):
+            return footprint_b
+    match = _PARAM_BILLIONS_RE.search(text)
+    if match:
+        val = float(match.group(1))
+        if val > 0:
+            return val
+    return None
+
+
+def _choose_inference_plan(
+    *,
+    total_vram_gb: float,
+    est_params_b: float | None,
+    has_adapter: bool = False,
+    precision: str = "auto",
+    merge_adapter: bool = True,
+    num_rollouts: int = 1,
+    max_prompt_batch_size: int = 0,
+    max_seq_len: int = 2560,
+    compute_capability_major: int = 8,
+) -> InferencePlan:
+    """Select bf16/fp16+merged vs 4-bit precision and safe multi-prompt batch size for a GPU."""
+    prec_norm = str(precision or "auto").strip().lower()
+    if prec_norm not in VALID_INFERENCE_PRECISIONS:
+        raise ValueError(
+            f"precision must be one of {sorted(VALID_INFERENCE_PRECISIONS)}, got {precision!r}"
+        )
+    if total_vram_gb <= 0:
+        raise ValueError(f"total_vram_gb must be > 0, got {total_vram_gb}")
+    if num_rollouts < 1:
+        raise ValueError(f"num_rollouts must be >= 1, got {num_rollouts}")
+    if max_prompt_batch_size < 0:
+        raise ValueError(f"max_prompt_batch_size must be >= 0, got {max_prompt_batch_size}")
+    if max_seq_len < 128:
+        raise ValueError(f"max_seq_len must be >= 128, got {max_seq_len}")
+
+    full_prec = "bf16" if compute_capability_major >= 8 else "fp16"
+    if prec_norm == "auto":
+        if est_params_b is not None and (est_params_b * 2.15 + 10.0) <= total_vram_gb:
+            resolved_prec = full_prec
+            use_4bit = False
+        else:
+            resolved_prec = "4bit"
+            use_4bit = True
+    elif prec_norm == "4bit":
+        resolved_prec = "4bit"
+        use_4bit = True
+    else:
+        resolved_prec = prec_norm
+        use_4bit = False
+
+    effective_params_b = est_params_b if est_params_b is not None else 12.0
+    est_weights_gb = round(effective_params_b * (0.72 if use_4bit else 2.15), 2)
+    free_kv_gb = max(0.0, total_vram_gb - est_weights_gb - 6.0)
+    per_seq_gb = max(0.25, 0.55 * (effective_params_b / 12.0) * (max_seq_len / 2560.0))
+    max_total_sequences = max(1, min(64, int(free_kv_gb / per_seq_gb)))
+
+    auto_cap = 32 if num_rollouts == 1 else 16
+    auto_prompt_bs = max(1, min(auto_cap, max_total_sequences // num_rollouts))
+    prompt_batch_size = min(max_prompt_batch_size, 64) if max_prompt_batch_size > 0 else auto_prompt_bs
+    should_merge = bool(has_adapter and merge_adapter and not use_4bit)
+
+    return InferencePlan(
+        precision=resolved_prec,
+        use_4bit=use_4bit,
+        merge_adapter=should_merge,
+        max_total_sequences=max_total_sequences,
+        prompt_batch_size=prompt_batch_size,
+        est_params_b=est_params_b,
+        est_weights_gb=est_weights_gb,
+        total_vram_gb=round(total_vram_gb, 2),
+    )
+
+
+def _load_inference_model(
+    model_id: str,
+    *,
+    plan: InferencePlan,
+    adapter: str | None = None,
+    revision: str | None = None,
+    hf_token: str | None = None,
+    trust_remote_code: bool = False,
+) -> Any:
+    """Load an inference model according to InferencePlan, merging LoRA into bf16/fp16 when safe."""
+    import torch
+    from transformers import BitsAndBytesConfig
+
+    use_bf16 = (
+        plan.precision == "bf16"
+        or (plan.use_4bit and torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 8)
+    )
+    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    bnb_config = (
+        BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=compute_dtype,
+            bnb_4bit_use_double_quant=True,
+        )
+        if plan.use_4bit
+        else None
+    )
+    model = _load_pretrained_causal_lm(
+        model_id,
+        compute_dtype=compute_dtype,
+        quantization_config=bnb_config,
+        revision=revision,
+        hf_token=hf_token,
+        trust_remote_code=trust_remote_code,
+    )
+    if adapter:
+        from peft import PeftModel
+
+        print(f"[adapter] Loading PEFT LoRA adapter from {adapter}...", flush=True)
+        model = PeftModel.from_pretrained(model, adapter)
+        if plan.merge_adapter and hasattr(model, "merge_and_unload"):
+            print(
+                f"[adapter] Merging LoRA adapter into {plan.precision} weights for fast inference...",
+                flush=True,
+            )
+            model = model.merge_and_unload()
+    _set_use_cache(model, True)
+    model.eval()
+    return model
+
+
+def _left_pad_sequences(
+    seqs: Sequence[Sequence[int]],
+    pad_id: int,
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Left-pad token sequences to uniform length for batched autoregressive generation."""
+    if not seqs:
+        return [], []
+    max_len = max(len(s) for s in seqs)
+    padded_ids: list[list[int]] = []
+    attn_masks: list[list[int]] = []
+    for seq in seqs:
+        pad_len = max_len - len(seq)
+        padded_ids.append(([pad_id] * pad_len) + list(seq))
+        attn_masks.append(([0] * pad_len) + ([1] * len(seq)))
+    return padded_ids, attn_masks
+
+
+def _group_indices_by_length(lengths: Sequence[int], batch_size: int) -> list[list[int]]:
+    """Group item indices into length-sorted batches (longest first) to minimize left-padding."""
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if not lengths:
+        return []
+    ordered = sorted(range(len(lengths)), key=lambda i: (-lengths[i], i))
+    return [ordered[pos : pos + batch_size] for pos in range(0, len(ordered), batch_size)]
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Detect CUDA out-of-memory errors cleanly for automatic batch-size backoff."""
+    name = type(exc).__name__.lower()
+    if "outofmemory" in name:
+        return True
+    msg = str(exc).lower()
+    return "out of memory" in msg and ("cuda" in msg or "cublas" in msg or "hip" in msg)
 
 
 def _set_use_cache(model: Any, enabled: bool) -> None:

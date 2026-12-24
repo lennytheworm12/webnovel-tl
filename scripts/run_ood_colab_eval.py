@@ -26,8 +26,14 @@ for _cand_dir in (
         sys.path.insert(0, str(_cand_dir))
 
 from colab_model_utils import (  # noqa: E402
+    _choose_inference_plan,
+    _estimate_model_params_billions,
     _format_eos_token_ids,
+    _group_indices_by_length,
+    _is_cuda_oom,
+    _left_pad_sequences,
     _load_4bit_model,
+    _load_inference_model,
     _needs_transformers_install,
     _normalize_token_ids,
     _parse_version_tuple,
@@ -132,6 +138,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--refine-think-budget-tokens", type=int, default=0)
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--revision", default=None)
+    parser.add_argument(
+        "--precision",
+        choices=["auto", "bf16", "fp16", "4bit"],
+        default="auto",
+        help="Inference weight precision ('auto' uses bf16/fp16 + merged LoRA when GPU VRAM fits, else 4-bit NF4).",
+    )
+    parser.add_argument(
+        "--merge-adapter",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Merge PEFT LoRA weights into bf16/fp16 base weights for faster inference (ignored in 4-bit mode).",
+    )
+    parser.add_argument(
+        "--eval-batch-size",
+        type=int,
+        default=0,
+        help="Max chunks per batch for independent (rolling_tail=0) suites (0 = auto from GPU VRAM).",
+    )
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--top-k", type=int, default=20)
@@ -148,20 +172,26 @@ def main(argv: list[str] | None = None) -> int:
 
     import torch
     import transformers
-    from transformers import AutoTokenizer, BitsAndBytesConfig
+    from transformers import AutoTokenizer
 
     from webnovel_tl import TranslateConfig, dump_jsonl, load_jsonl, translate_document
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required")
 
-    use_bf16 = torch.cuda.get_device_capability(0)[0] >= 8
-    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=compute_dtype,
-        bnb_4bit_use_double_quant=True,
+    props = torch.cuda.get_device_properties(0)
+    total_vram_gb = props.total_memory / (1024 ** 3)
+    cc_major = torch.cuda.get_device_capability(0)[0]
+    plan = _choose_inference_plan(
+        total_vram_gb=total_vram_gb,
+        est_params_b=_estimate_model_params_billions(args.model),
+        has_adapter=bool(args.adapter),
+        precision=args.precision,
+        merge_adapter=args.merge_adapter,
+        num_rollouts=1,
+        max_prompt_batch_size=args.eval_batch_size,
+        max_seq_len=max(2560, args.max_new_tokens + 1536),
+        compute_capability_major=cc_major,
     )
     hf_token = _resolve_hf_token()
     tokenizer = AutoTokenizer.from_pretrained(
@@ -170,20 +200,14 @@ def main(argv: list[str] | None = None) -> int:
         token=hf_token,
         trust_remote_code=args.trust_remote_code,
     )
-    model = _load_4bit_model(
+    model = _load_inference_model(
         args.model,
-        quantization_config=bnb_config,
-        compute_dtype=compute_dtype,
+        plan=plan,
+        adapter=args.adapter,
         revision=args.revision,
         hf_token=hf_token,
         trust_remote_code=args.trust_remote_code,
     )
-    if args.adapter:
-        from peft import PeftModel
-
-        print(f"[adapter] Loading PEFT LoRA adapter from {args.adapter}...", flush=True)
-        model = PeftModel.from_pretrained(model, args.adapter)
-    model.eval()
     any_thinking = bool(args.enable_thinking or (args.enable_refine and args.refine_thinking))
     if any_thinking:
         torch.manual_seed(args.seed)
@@ -206,18 +230,26 @@ def main(argv: list[str] | None = None) -> int:
     eos_id_set = set(eos_ids)
     eos_stop = _format_eos_token_ids(eos_ids)
     print(
-        f"[env] gpu={torch.cuda.get_device_name(0)}, dtype={compute_dtype}, "
-        f"transformers={transformers.__version__}, model={args.model}, "
-        f"rep_penalty={args.repetition_penalty}, eos_id={eos_id}, "
-        f"gen_eos={gen_eos}, think_end_id={think_end_id}",
+        f"[env] gpu={torch.cuda.get_device_name(0)} ({total_vram_gb:.1f}GB), "
+        f"precision={plan.precision}, merge_adapter={plan.merge_adapter}, "
+        f"eval_batch_size={plan.prompt_batch_size}, transformers={transformers.__version__}, "
+        f"model={args.model}, rep_penalty={args.repetition_penalty}, "
+        f"eos_id={eos_id}, gen_eos={gen_eos}, think_end_id={think_end_id}",
         flush=True,
     )
     phase1_eos = _format_eos_token_ids(eos_ids, think_end_id)
 
     class _HFChatBackend:
-        def __init__(self, *, enable_thinking: bool, think_budget_tokens: int) -> None:
+        def __init__(
+            self,
+            *,
+            enable_thinking: bool,
+            think_budget_tokens: int,
+            eval_batch_size: int = 1,
+        ) -> None:
             self.enable_thinking = enable_thinking
             self.think_budget_tokens = think_budget_tokens
+            self.eval_batch_size = max(1, int(eval_batch_size))
             self.chunk_stats: list[dict[str, Any]] = []
 
         def reset_stats(self) -> list[dict[str, Any]]:
@@ -225,24 +257,85 @@ def main(argv: list[str] | None = None) -> int:
             self.chunk_stats.clear()
             return prev
 
-        def complete(self, system_prompt: str, user_prompt: str) -> str:
+        def _format_prompt_text(self, system_prompt: str, user_prompt: str) -> str:
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ]
             try:
-                prompt_text = tokenizer.apply_chat_template(
+                return tokenizer.apply_chat_template(
                     messages,
                     tokenize=False,
                     add_generation_prompt=True,
                     enable_thinking=self.enable_thinking,
                 )
             except TypeError:
-                prompt_text = tokenizer.apply_chat_template(
+                return tokenizer.apply_chat_template(
                     messages,
                     tokenize=False,
                     add_generation_prompt=True,
                 )
+
+        def complete_batch(self, prompts: list[tuple[str, str]]) -> list[str]:
+            if self.enable_thinking or self.eval_batch_size <= 1 or len(prompts) <= 1:
+                return [self.complete(sys_p, usr_p) for sys_p, usr_p in prompts]
+
+            encoded: list[list[int]] = []
+            for sys_p, usr_p in prompts:
+                prompt_text = self._format_prompt_text(sys_p, usr_p)
+                ids = tokenizer(
+                    prompt_text,
+                    add_special_tokens=_should_add_special_tokens(
+                        prompt_text, tokenizer.bos_token
+                    ),
+                )["input_ids"]
+                encoded.append(list(ids))
+
+            outputs: list[str] = [""] * len(prompts)
+            pending = [i for grp in _group_indices_by_length([len(s) for s in encoded], 1) for i in grp]
+            cur_bs = self.eval_batch_size
+            pos = 0
+            while pos < len(pending):
+                batch_indices = pending[pos : pos + cur_bs]
+                batch_seqs = [encoded[idx] for idx in batch_indices]
+                padded_ids, attn_masks = _left_pad_sequences(batch_seqs, pad_id)
+                batch_inputs = {
+                    "input_ids": torch.tensor(padded_ids, device=model.device, dtype=torch.long),
+                    "attention_mask": torch.tensor(attn_masks, device=model.device, dtype=torch.long),
+                }
+                batch_width = batch_inputs["input_ids"].shape[1]
+                gen_kwargs: dict[str, Any] = {
+                    "max_new_tokens": args.max_new_tokens,
+                    "repetition_penalty": args.repetition_penalty,
+                    "pad_token_id": pad_id,
+                    "do_sample": False,
+                }
+                if eos_stop is not None:
+                    gen_kwargs["eos_token_id"] = eos_stop
+                try:
+                    with torch.no_grad():
+                        out_ids = model.generate(**batch_inputs, **gen_kwargs)
+                except RuntimeError as exc:
+                    if not _is_cuda_oom(exc) or cur_bs <= 1:
+                        raise
+                    torch.cuda.empty_cache()
+                    cur_bs = max(1, cur_bs // 2)
+                    self.eval_batch_size = cur_bs
+                    print(
+                        f"[eval-oom] Reducing eval_batch_size -> {cur_bs} and retrying...",
+                        flush=True,
+                    )
+                    continue
+
+                for row_i, orig_idx in enumerate(batch_indices):
+                    outputs[orig_idx] = tokenizer.decode(
+                        out_ids[row_i][batch_width:], skip_special_tokens=True
+                    )
+                pos += len(batch_indices)
+            return outputs
+
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            prompt_text = self._format_prompt_text(system_prompt, user_prompt)
             inputs = tokenizer(
                 prompt_text,
                 return_tensors="pt",
@@ -366,11 +459,13 @@ def main(argv: list[str] | None = None) -> int:
     backend = _HFChatBackend(
         enable_thinking=bool(args.enable_thinking),
         think_budget_tokens=args.think_budget_tokens,
+        eval_batch_size=plan.prompt_batch_size,
     )
     refine_backend = (
         _HFChatBackend(
             enable_thinking=bool(args.refine_thinking),
             think_budget_tokens=args.refine_think_budget_tokens,
+            eval_batch_size=plan.prompt_batch_size,
         )
         if args.enable_refine
         else None

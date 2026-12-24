@@ -25,8 +25,14 @@ for _cand_dir in (
         sys.path.insert(0, str(_cand_dir))
 
 from colab_model_utils import (  # noqa: E402
+    _choose_inference_plan,
+    _estimate_model_params_billions,
     _format_eos_token_ids,
+    _group_indices_by_length,
+    _is_cuda_oom,
+    _left_pad_sequences,
     _load_4bit_model,
+    _load_inference_model,
     _needs_transformers_install,
     _normalize_token_ids,
     _parse_version_tuple,
@@ -117,23 +123,6 @@ def _extract_phase1_reasoning(
     return trimmed, True
 
 
-def _left_pad_sequences(
-    seqs: Sequence[Sequence[int]],
-    pad_id: int,
-) -> tuple[list[list[int]], list[list[int]]]:
-    """Left-pad token sequences to uniform length for batched autoregressive generation."""
-    if not seqs:
-        return [], []
-    max_len = max(len(s) for s in seqs)
-    padded_ids: list[list[int]] = []
-    attn_masks: list[list[int]] = []
-    for s in seqs:
-        pad_len = max_len - len(s)
-        padded_ids.append(([pad_id] * pad_len) + list(s))
-        attn_masks.append(([0] * pad_len) + ([1] * len(s)))
-    return padded_ids, attn_masks
-
-
 def _plan_rollout_batches(num_rollouts: int, max_batch_size: int) -> list[int]:
     """Split num_rollouts into independent batches bounded by max_batch_size (0 = single batch)."""
     if num_rollouts < 1:
@@ -169,6 +158,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--concise-thinking", action="store_true")
     parser.add_argument("--num-rollouts", type=int, default=4)
     parser.add_argument("--max-batch-size", type=int, default=0, help="Split non-thinking K rollouts into batches of <= N (0 = single batch).")
+    parser.add_argument(
+        "--prompt-batch-size",
+        type=int,
+        default=0,
+        help="Number of prompts to generate concurrently in non-thinking mode (0 = auto from GPU VRAM).",
+    )
+    parser.add_argument(
+        "--precision",
+        choices=["auto", "bf16", "fp16", "4bit"],
+        default="auto",
+        help="Inference weight precision ('auto' uses bf16/fp16 + merged LoRA when GPU VRAM fits, else 4-bit NF4).",
+    )
+    parser.add_argument(
+        "--merge-adapter",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Merge PEFT LoRA weights into bf16/fp16 base weights for faster rollouts (ignored in 4-bit mode).",
+    )
     parser.add_argument("--think-budgets", default="280,512")
     parser.add_argument("--max-new-tokens", type=int, default=1024)
     parser.add_argument("--temperature", type=float, default=0.85)
@@ -186,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
 
     import torch
     import transformers
-    from transformers import AutoTokenizer, BitsAndBytesConfig
+    from transformers import AutoTokenizer
 
     from build_dpo_prompts import deserialize_chunk_context
     from webnovel_tl.translate import build_translation_messages
@@ -216,13 +223,19 @@ def main(argv: list[str] | None = None) -> int:
         if line.strip()
     ]
 
-    use_bf16 = torch.cuda.get_device_capability(0)[0] >= 8
-    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_compute_dtype=compute_dtype,
-        bnb_4bit_use_double_quant=True,
+    props = torch.cuda.get_device_properties(0)
+    total_vram_gb = props.total_memory / (1024 ** 3)
+    cc_major = torch.cuda.get_device_capability(0)[0]
+    plan = _choose_inference_plan(
+        total_vram_gb=total_vram_gb,
+        est_params_b=_estimate_model_params_billions(args.model),
+        has_adapter=bool(args.adapter),
+        precision=args.precision,
+        merge_adapter=args.merge_adapter,
+        num_rollouts=args.num_rollouts,
+        max_prompt_batch_size=args.prompt_batch_size,
+        max_seq_len=max(2560, args.max_new_tokens + 1536),
+        compute_capability_major=cc_major,
     )
     hf_token = _resolve_hf_token()
     tokenizer = AutoTokenizer.from_pretrained(
@@ -231,20 +244,14 @@ def main(argv: list[str] | None = None) -> int:
         token=hf_token,
         trust_remote_code=args.trust_remote_code,
     )
-    model = _load_4bit_model(
+    model = _load_inference_model(
         args.model,
-        quantization_config=bnb_config,
-        compute_dtype=compute_dtype,
+        plan=plan,
+        adapter=args.adapter,
         revision=args.revision,
         hf_token=hf_token,
         trust_remote_code=args.trust_remote_code,
     )
-    if args.adapter:
-        from peft import PeftModel
-
-        print(f"[rollouts] Loading adapter {args.adapter}...", flush=True)
-        model = PeftModel.from_pretrained(model, args.adapter)
-    model.eval()
     torch.manual_seed(args.seed)
 
     gen_eos = getattr(model.generation_config, "eos_token_id", None)
@@ -255,7 +262,9 @@ def main(argv: list[str] | None = None) -> int:
     think_end_id: int | None = _resolve_think_end_token_id(tokenizer) if thinking_on else None
     phase1_eos = _format_eos_token_ids(eos_ids, think_end_id) if thinking_on else eos_stop
     print(
-        f"[env] gpu={torch.cuda.get_device_name(0)}, dtype={compute_dtype}, "
+        f"[env] gpu={torch.cuda.get_device_name(0)} ({total_vram_gb:.1f}GB), "
+        f"precision={plan.precision}, merge_adapter={plan.merge_adapter}, "
+        f"prompt_batch_size={plan.prompt_batch_size}, max_total_seqs={plan.max_total_sequences}, "
         f"transformers={transformers.__version__}, model={args.model}, "
         f"eos_ids={eos_ids}, pad_id={pad_id}, think_end_id={think_end_id}",
         flush=True,
@@ -270,125 +279,109 @@ def main(argv: list[str] | None = None) -> int:
         "pad_token_id": pad_id,
     }
 
-    t0 = time.perf_counter()
-    written = 0
-    mode = "a" if (args.resume and out_path.is_file()) else "w"
-    with out_path.open(mode, encoding="utf-8") as fout:
-        for p_idx, row in enumerate(prompt_rows):
-            ctx, domain = deserialize_chunk_context(row)
-            key = (ctx.case_id, ctx.chunk_index)
-            if key in done_keys:
-                continue
-
-            sys_prompt, usr_prompt = build_translation_messages(
-                ctx.source_paragraphs,
-                active_glossary=ctx.glossary,
-                prev_summary=ctx.prev_summary,
-                rolling_tail=ctx.prev_tail,
-                source_lang=ctx.source_lang,
-                genre=ctx.genre,
-                concise_thinking_hint=concise_hint,
+    def _encode_prompt_row(row: dict[str, Any]) -> tuple[Any, str, list[int]]:
+        ctx, domain = deserialize_chunk_context(row)
+        sys_prompt, usr_prompt = build_translation_messages(
+            ctx.source_paragraphs,
+            active_glossary=ctx.glossary,
+            prev_summary=ctx.prev_summary,
+            rolling_tail=ctx.prev_tail,
+            source_lang=ctx.source_lang,
+            genre=ctx.genre,
+            concise_thinking_hint=concise_hint,
+        )
+        msgs = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": usr_prompt},
+        ]
+        try:
+            prompt_text = tokenizer.apply_chat_template(
+                msgs,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=thinking_on,
             )
-            msgs = [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": usr_prompt},
-            ]
-            try:
-                prompt_text = tokenizer.apply_chat_template(
-                    msgs,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    enable_thinking=thinking_on,
-                )
-            except TypeError:
-                prompt_text = tokenizer.apply_chat_template(
-                    msgs,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-
-            inputs = tokenizer(
+        except TypeError:
+            prompt_text = tokenizer.apply_chat_template(
+                msgs,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        ids = list(
+            tokenizer(
                 prompt_text,
-                return_tensors="pt",
                 add_special_tokens=_should_add_special_tokens(
                     prompt_text, getattr(tokenizer, "bos_token", None)
                 ),
-            ).to(model.device)
-            prompt_ids_list = inputs["input_ids"][0].tolist()
-            prompt_len = len(prompt_ids_list)
-            rollouts: list[dict[str, Any]] = []
+            )["input_ids"]
+        )
+        return ctx, domain, ids
 
-            if thinking_on:
-                close_tokens = (
-                    ([think_end_id] if think_end_id is not None else [])
-                    + tokenizer.encode(
-                        "\n\n" if think_end_id is not None else "\n</think>\n\n",
-                        add_special_tokens=False,
-                    )
+    t0 = time.perf_counter()
+    written = 0
+    mode = "a" if (args.resume and out_path.is_file()) else "w"
+    use_multi_prompt_batch = (
+        not thinking_on
+        and plan.prompt_batch_size > 1
+        and (args.max_batch_size <= 0 or args.max_batch_size >= args.num_rollouts)
+    )
+    with out_path.open(mode, encoding="utf-8") as fout:
+        if use_multi_prompt_batch:
+            pending_items: list[tuple[int, dict[str, Any], Any, str, list[int]]] = []
+            for p_idx, row in enumerate(prompt_rows):
+                ctx, domain = deserialize_chunk_context(row)
+                if (ctx.case_id, ctx.chunk_index) in done_keys:
+                    continue
+                ctx, domain, prompt_ids_list = _encode_prompt_row(row)
+                pending_items.append((p_idx, row, ctx, domain, prompt_ids_list))
+                if args.max_prompts > 0 and len(pending_items) >= args.max_prompts:
+                    break
+
+            ordered_idx = [
+                i
+                for grp in _group_indices_by_length(
+                    [len(item[4]) for item in pending_items], 1
                 )
-                prefix_seqs: list[list[int]] = []
-                meta_items: list[tuple[str, int, bool, int]] = []
-
-                for budget, k_cnt in budget_schedule:
-                    with torch.no_grad():
-                        out1 = model.generate(
-                            **inputs,
-                            max_new_tokens=budget,
-                            num_return_sequences=k_cnt,
-                            eos_token_id=phase1_eos,
-                            **sample_kwargs,
-                        )
-                    for r_i in range(out1.shape[0]):
-                        raw_phase1 = out1[r_i][prompt_len:].tolist()
-                        reason_ids, forced_close = _extract_phase1_reasoning(
-                            raw_phase1,
-                            think_end_id=think_end_id,
-                            eos_id=eos_ids,
-                            pad_id=pad_id,
-                        )
-                        reason_text = _clean_reasoning_text(
-                            tokenizer.decode(reason_ids, skip_special_tokens=True)
-                        )
-                        prefix_seqs.append(prompt_ids_list + reason_ids + close_tokens)
-                        meta_items.append((reason_text, len(reason_ids), forced_close, budget))
-
-                padded_ids, attn_masks = _left_pad_sequences(prefix_seqs, pad_id)
-                ans_batch = {
+                for i in grp
+            ]
+            cur_pbs = plan.prompt_batch_size
+            pos = 0
+            while pos < len(ordered_idx):
+                batch_slots = ordered_idx[pos : pos + cur_pbs]
+                batch_items = [pending_items[slot] for slot in batch_slots]
+                padded_ids, attn_masks = _left_pad_sequences(
+                    [item[4] for item in batch_items], pad_id
+                )
+                batch_inputs = {
                     "input_ids": torch.tensor(padded_ids, device=model.device, dtype=torch.long),
                     "attention_mask": torch.tensor(attn_masks, device=model.device, dtype=torch.long),
                 }
-                batch_prompt_width = ans_batch["input_ids"].shape[1]
-                with torch.no_grad():
-                    out2 = model.generate(
-                        **ans_batch,
-                        max_new_tokens=args.max_new_tokens,
-                        eos_token_id=eos_stop,
-                        **sample_kwargs,
-                    )
-                for r_i, (reason_text, think_tok, forced_close, budget) in enumerate(meta_items):
-                    ans_ids = out2[r_i][batch_prompt_width:].tolist()
-                    raw_answer = tokenizer.decode(ans_ids, skip_special_tokens=True)
-                    rollouts.append(
-                        {
-                            "raw_answer": raw_answer,
-                            "reasoning": reason_text,
-                            "think_tokens": think_tok,
-                            "forced_close": forced_close,
-                            "budget": budget,
-                        }
-                    )
-            else:
-                for batch_k in _plan_rollout_batches(args.num_rollouts, args.max_batch_size):
+                batch_prompt_width = batch_inputs["input_ids"].shape[1]
+                try:
                     with torch.no_grad():
                         out = model.generate(
-                            **inputs,
+                            **batch_inputs,
                             max_new_tokens=args.max_new_tokens,
-                            num_return_sequences=batch_k,
+                            num_return_sequences=args.num_rollouts,
                             eos_token_id=eos_stop,
                             **sample_kwargs,
                         )
-                    for r_i in range(out.shape[0]):
-                        ans_ids = out[r_i][prompt_len:].tolist()
+                except RuntimeError as exc:
+                    if not _is_cuda_oom(exc) or cur_pbs <= 1:
+                        raise
+                    torch.cuda.empty_cache()
+                    cur_pbs = max(1, cur_pbs // 2)
+                    print(
+                        f"[rollouts-oom] Reducing prompt_batch_size -> {cur_pbs} and retrying...",
+                        flush=True,
+                    )
+                    continue
+
+                for b_i, (p_idx, row, ctx, domain, _prompt_ids_list) in enumerate(batch_items):
+                    rollouts = []
+                    base_row = b_i * args.num_rollouts
+                    for r_i in range(args.num_rollouts):
+                        ans_ids = out[base_row + r_i][batch_prompt_width:].tolist()
                         rollouts.append(
                             {
                                 "raw_answer": tokenizer.decode(ans_ids, skip_special_tokens=True),
@@ -398,33 +391,144 @@ def main(argv: list[str] | None = None) -> int:
                                 "budget": 0,
                             }
                         )
-
-            record = {
-                **row,
-                "domain": domain,
-                "thinking_mode": thinking_on,
-                "rollouts": rollouts,
-            }
-            fout.write(json.dumps(record, ensure_ascii=False) + "\n")
-            fout.flush()
-            written += 1
-
-            think_info = (
-                f"think={[r['think_tokens'] for r in rollouts]} forced={sum(1 for r in rollouts if r['forced_close'])}/{len(rollouts)}"
-                if thinking_on
-                else "non-thinking"
-            )
-            print(
-                f"[{p_idx + 1}/{len(prompt_rows)}] {ctx.case_id}#c{ctx.chunk_index} ({domain}) "
-                f"{think_info} elapsed={time.perf_counter() - t0:.1f}s",
-                flush=True,
-            )
-            if args.max_prompts > 0 and written >= args.max_prompts:
+                    record = {
+                        **row,
+                        "domain": domain,
+                        "thinking_mode": False,
+                        "rollouts": rollouts,
+                    }
+                    fout.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    written += 1
+                fout.flush()
+                pos += len(batch_slots)
                 print(
-                    f"[rollouts] Reached --max-prompts={args.max_prompts}; stopping cleanly.",
+                    f"[batch pbs={len(batch_slots)} K={args.num_rollouts}] "
+                    f"written={written}/{len(pending_items)} "
+                    f"elapsed={time.perf_counter() - t0:.1f}s",
                     flush=True,
                 )
-                break
+        else:
+            for p_idx, row in enumerate(prompt_rows):
+                ctx, domain = deserialize_chunk_context(row)
+                key = (ctx.case_id, ctx.chunk_index)
+                if key in done_keys:
+                    continue
+
+                ctx, domain, prompt_ids_list = _encode_prompt_row(row)
+                inputs = {
+                    "input_ids": torch.tensor([prompt_ids_list], device=model.device, dtype=torch.long),
+                    "attention_mask": torch.ones((1, len(prompt_ids_list)), device=model.device, dtype=torch.long),
+                }
+                prompt_len = len(prompt_ids_list)
+                rollouts = []
+
+                if thinking_on:
+                    close_tokens = (
+                        ([think_end_id] if think_end_id is not None else [])
+                        + tokenizer.encode(
+                            "\n\n" if think_end_id is not None else "\n</think>\n\n",
+                            add_special_tokens=False,
+                        )
+                    )
+                    prefix_seqs: list[list[int]] = []
+                    meta_items: list[tuple[str, int, bool, int]] = []
+
+                    for budget, k_cnt in budget_schedule:
+                        with torch.no_grad():
+                            out1 = model.generate(
+                                **inputs,
+                                max_new_tokens=budget,
+                                num_return_sequences=k_cnt,
+                                eos_token_id=phase1_eos,
+                                **sample_kwargs,
+                            )
+                        for r_i in range(out1.shape[0]):
+                            raw_phase1 = out1[r_i][prompt_len:].tolist()
+                            reason_ids, forced_close = _extract_phase1_reasoning(
+                                raw_phase1,
+                                think_end_id=think_end_id,
+                                eos_id=eos_ids,
+                                pad_id=pad_id,
+                            )
+                            reason_text = _clean_reasoning_text(
+                                tokenizer.decode(reason_ids, skip_special_tokens=True)
+                            )
+                            prefix_seqs.append(prompt_ids_list + reason_ids + close_tokens)
+                            meta_items.append((reason_text, len(reason_ids), forced_close, budget))
+
+                    padded_ids, attn_masks = _left_pad_sequences(prefix_seqs, pad_id)
+                    ans_batch = {
+                        "input_ids": torch.tensor(padded_ids, device=model.device, dtype=torch.long),
+                        "attention_mask": torch.tensor(attn_masks, device=model.device, dtype=torch.long),
+                    }
+                    batch_prompt_width = ans_batch["input_ids"].shape[1]
+                    with torch.no_grad():
+                        out2 = model.generate(
+                            **ans_batch,
+                            max_new_tokens=args.max_new_tokens,
+                            eos_token_id=eos_stop,
+                            **sample_kwargs,
+                        )
+                    for r_i, (reason_text, think_tok, forced_close, budget) in enumerate(meta_items):
+                        ans_ids = out2[r_i][batch_prompt_width:].tolist()
+                        raw_answer = tokenizer.decode(ans_ids, skip_special_tokens=True)
+                        rollouts.append(
+                            {
+                                "raw_answer": raw_answer,
+                                "reasoning": reason_text,
+                                "think_tokens": think_tok,
+                                "forced_close": forced_close,
+                                "budget": budget,
+                            }
+                        )
+                else:
+                    for batch_k in _plan_rollout_batches(args.num_rollouts, args.max_batch_size):
+                        with torch.no_grad():
+                            out = model.generate(
+                                **inputs,
+                                max_new_tokens=args.max_new_tokens,
+                                num_return_sequences=batch_k,
+                                eos_token_id=eos_stop,
+                                **sample_kwargs,
+                            )
+                        for r_i in range(out.shape[0]):
+                            ans_ids = out[r_i][prompt_len:].tolist()
+                            rollouts.append(
+                                {
+                                    "raw_answer": tokenizer.decode(ans_ids, skip_special_tokens=True),
+                                    "reasoning": "",
+                                    "think_tokens": None,
+                                    "forced_close": False,
+                                    "budget": 0,
+                                }
+                            )
+
+                record = {
+                    **row,
+                    "domain": domain,
+                    "thinking_mode": thinking_on,
+                    "rollouts": rollouts,
+                }
+                fout.write(json.dumps(record, ensure_ascii=False) + "\n")
+                fout.flush()
+                written += 1
+
+                think_info = (
+                    f"think={[r['think_tokens'] for r in rollouts]} forced={sum(1 for r in rollouts if r['forced_close'])}/{len(rollouts)}"
+                    if thinking_on
+                    else "non-thinking"
+                )
+                print(
+                    f"[{p_idx + 1}/{len(prompt_rows)}] {ctx.case_id}#c{ctx.chunk_index} ({domain}) "
+                    f"{think_info} elapsed={time.perf_counter() - t0:.1f}s",
+                    flush=True,
+                )
+                if args.max_prompts > 0 and written >= args.max_prompts:
+                    print(
+                        f"[rollouts] Reached --max-prompts={args.max_prompts}; stopping cleanly.",
+                        flush=True,
+                    )
+                    break
 
     print(f"[rollouts] Done: wrote {written} new prompt(s) -> {out_path} in {time.perf_counter() - t0:.1f}s", flush=True)
     return 0

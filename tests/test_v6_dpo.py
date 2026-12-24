@@ -1437,4 +1437,237 @@ def test_build_v9_dpo_prompts_disjointness_and_idiom_exclusion() -> None:
     assert "머리 구간" not in joined
 
 
+@pytest.mark.parametrize(
+    ("model_id", "expected_b"),
+    [
+        ("google/gemma-4-12B-it", 12.0),
+        ("google/gemma-4-27B-it", 27.0),
+        ("google/gemma-4-E4B-it", 8.0),
+        ("google/gemma-4-E2B-it", 5.0),
+        ("Qwen/Qwen3-8B", 8.0),
+        ("Qwen/Qwen2.5-1.5B-Instruct", 1.5),
+        ("custom/my-translator-v1", None),
+    ],
+)
+def test_estimate_model_params_billions(model_id: str, expected_b: float | None) -> None:
+    utils = _load_script("colab_model_utils.py")
+    assert utils._estimate_model_params_billions(model_id) == expected_b
+
+
+@pytest.mark.parametrize(
+    (
+        "label",
+        "vram_gb",
+        "params_b",
+        "has_adapter",
+        "precision",
+        "merge_adapter",
+        "num_rollouts",
+        "cc_major",
+        "exp_prec",
+        "exp_4bit",
+        "exp_merge",
+        "min_pbs",
+    ),
+    [
+        ("12B_L4_K8", 22.5, 12.0, True, "auto", True, 8, 8, "4bit", True, False, 1),
+        ("12B_A100_40_K8", 39.5, 12.0, True, "auto", True, 8, 8, "bf16", False, True, 1),
+        ("12B_A100_80_K8", 79.3, 12.0, True, "auto", True, 8, 8, "bf16", False, True, 8),
+        ("12B_A100_80_eval", 79.3, 12.0, True, "auto", True, 1, 8, "bf16", False, True, 32),
+        ("E4B_L4_K8", 22.5, 8.0, True, "auto", True, 8, 8, "4bit", True, False, 2),
+        ("E4B_A100_40_K8", 39.5, 8.0, True, "auto", True, 8, 8, "bf16", False, True, 4),
+        ("27B_A100_40_K8", 39.5, 27.0, True, "auto", True, 8, 8, "4bit", True, False, 1),
+        ("27B_A100_80_eval", 79.3, 27.0, True, "auto", True, 1, 8, "bf16", False, True, 8),
+        ("27B_G4_96_K8", 96.0, 27.0, True, "auto", True, 8, 8, "bf16", False, True, 3),
+        ("4B_T4_fp16", 15.0, 2.0, True, "auto", True, 1, 7, "fp16", False, True, 16),
+        ("force_4bit_on_A100", 79.3, 12.0, True, "4bit", True, 8, 8, "4bit", True, False, 8),
+        ("no_merge_flag", 79.3, 12.0, True, "auto", False, 1, 8, "bf16", False, False, 32),
+        ("unknown_model_safe_4bit", 79.3, None, True, "auto", True, 8, 8, "4bit", True, False, 8),
+    ],
+)
+def test_choose_inference_plan_matrix(
+    label: str,
+    vram_gb: float,
+    params_b: float | None,
+    has_adapter: bool,
+    precision: str,
+    merge_adapter: bool,
+    num_rollouts: int,
+    cc_major: int,
+    exp_prec: str,
+    exp_4bit: bool,
+    exp_merge: bool,
+    min_pbs: int,
+) -> None:
+    utils = _load_script("colab_model_utils.py")
+    plan = utils._choose_inference_plan(
+        total_vram_gb=vram_gb,
+        est_params_b=params_b,
+        has_adapter=has_adapter,
+        precision=precision,
+        merge_adapter=merge_adapter,
+        num_rollouts=num_rollouts,
+        compute_capability_major=cc_major,
+    )
+    assert plan.precision == exp_prec, label
+    assert plan.use_4bit is exp_4bit, label
+    assert plan.merge_adapter is exp_merge, label
+    assert plan.prompt_batch_size >= min_pbs, label
+    assert 1 <= plan.max_total_sequences <= 64, label
+
+    override = utils._choose_inference_plan(
+        total_vram_gb=79.3,
+        est_params_b=12.0,
+        has_adapter=False,
+        num_rollouts=8,
+        max_prompt_batch_size=3,
+    )
+    assert override.prompt_batch_size == 3
+    assert override.merge_adapter is False
+
+    with pytest.raises(ValueError, match="precision"):
+        utils._choose_inference_plan(total_vram_gb=24.0, est_params_b=8.0, precision="int8")
+
+
+def test_load_inference_model_merges_bf16_and_skips_merge_4bit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    utils = _load_script("colab_model_utils.py")
+    events: list[tuple[str, Any]] = []
+
+    class _FakeBaseModel:
+        def __init__(self) -> None:
+            self.config = types.SimpleNamespace(
+                use_cache=False, text_config=types.SimpleNamespace(use_cache=False)
+            )
+            self.eval_called = False
+
+        def eval(self) -> None:
+            self.eval_called = True
+
+    class _FakePeftModel(_FakeBaseModel):
+        def __init__(self, base: _FakeBaseModel) -> None:
+            super().__init__()
+            self._base = base
+
+        def merge_and_unload(self) -> _FakeBaseModel:
+            events.append(("merge_and_unload", True))
+            return self._base
+
+    class _FakePeftCls:
+        @staticmethod
+        def from_pretrained(model: _FakeBaseModel, adapter: str) -> _FakePeftModel:
+            events.append(("peft_load", adapter))
+            return _FakePeftModel(model)
+
+    class _FakeAutoCausal:
+        @staticmethod
+        def from_pretrained(model_id: str, **kwargs: Any) -> _FakeBaseModel:
+            events.append(("load_base", kwargs.get("quantization_config") is not None))
+            return _FakeBaseModel()
+
+    class _FakeBnb:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    fake_tf = types.SimpleNamespace(
+        AutoModelForCausalLM=_FakeAutoCausal,
+        BitsAndBytesConfig=_FakeBnb,
+    )
+    fake_peft = types.SimpleNamespace(PeftModel=_FakePeftCls)
+    monkeypatch.setitem(sys.modules, "transformers", fake_tf)
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+    # Case 1: bf16 + adapter -> no quantization_config, calls merge_and_unload(), sets use_cache=True
+    plan_bf16 = utils._choose_inference_plan(
+        total_vram_gb=79.3, est_params_b=12.0, has_adapter=True, precision="auto"
+    )
+    m_bf16 = utils._load_inference_model("google/gemma-4-12B-it", plan=plan_bf16, adapter="/tmp/a")
+    assert events == [("load_base", False), ("peft_load", "/tmp/a"), ("merge_and_unload", True)]
+    assert m_bf16.config.use_cache is True
+    assert m_bf16.config.text_config.use_cache is True
+    assert m_bf16.eval_called is True
+
+    # Case 2: 4bit + adapter -> passes quantization_config, does NOT call merge_and_unload()
+    events.clear()
+    plan_4bit = utils._choose_inference_plan(
+        total_vram_gb=22.5, est_params_b=12.0, has_adapter=True, precision="auto"
+    )
+    m_4bit = utils._load_inference_model("google/gemma-4-12B-it", plan=plan_4bit, adapter="/tmp/a")
+    assert events == [("load_base", True), ("peft_load", "/tmp/a")]
+    assert m_4bit.config.use_cache is True
+    assert m_4bit.eval_called is True
+
+
+def test_group_indices_by_length_and_cuda_oom_detection() -> None:
+    utils = _load_script("colab_model_utils.py")
+    assert utils._group_indices_by_length([10, 50, 30, 50, 5], batch_size=2) == [
+        [1, 3],
+        [2, 0],
+        [4],
+    ]
+    assert utils._group_indices_by_length([], batch_size=4) == []
+    with pytest.raises(ValueError, match="batch_size"):
+        utils._group_indices_by_length([10], batch_size=0)
+
+    assert utils._is_cuda_oom(RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")) is True
+    assert utils._is_cuda_oom(RuntimeError("some unrelated runtime error")) is False
+
+
+def test_translate_paragraphs_batches_only_when_rolling_tail_zero() -> None:
+    from webnovel_tl import TranslateConfig, translate_paragraphs
+
+    class _BatchAwareBackend:
+        def __init__(self) -> None:
+            self.single_calls = 0
+            self.batch_calls: list[int] = []
+
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.single_calls += 1
+            count = user_prompt.count("\n[") + (1 if "[1] " in user_prompt else 0)
+            lines = [ln for ln in user_prompt.splitlines() if ln.startswith("[")]
+            n = max(1, len(lines)) if lines else max(1, count)
+            return "\n".join(f"[{i}] En line {i}" for i in range(1, n + 1))
+
+        def complete_batch(self, prompts: Sequence[tuple[str, str]]) -> list[str]:
+            self.batch_calls.append(len(prompts))
+            results: list[str] = []
+            for _sys_p, usr_p in prompts:
+                lines = [ln for ln in usr_p.splitlines() if ln.startswith("[")]
+                n = max(1, len(lines))
+                results.append("\n".join(f"[{i}] Batch line {i}" for i in range(1, n + 1)))
+            return results
+
+    paras = [f"한국어 문장 {i}입니다." for i in range(6)]
+
+    # rolling_tail=0 -> dispatches a single complete_batch over 3 chunks (2 paras/chunk)
+    b_zero = _BatchAwareBackend()
+    res_zero = translate_paragraphs(
+        paras,
+        b_zero,
+        config=TranslateConfig(max_chunk_paragraphs=2, rolling_tail_paragraphs=0),
+    )
+    assert b_zero.batch_calls == [3]
+    assert b_zero.single_calls == 0
+    assert res_zero.chunk_count == 3
+    assert len(res_zero.translations) == 6
+    assert res_zero.warnings == ()
+
+    # rolling_tail=3 -> strictly sequential (never calls complete_batch)
+    b_tail = _BatchAwareBackend()
+    res_tail = translate_paragraphs(
+        paras,
+        b_tail,
+        config=TranslateConfig(max_chunk_paragraphs=2, rolling_tail_paragraphs=3),
+    )
+    assert b_tail.batch_calls == []
+    assert b_tail.single_calls == 3
+    assert len(res_tail.translations) == 6
+    assert res_tail.warnings == ()
+
+
+
 

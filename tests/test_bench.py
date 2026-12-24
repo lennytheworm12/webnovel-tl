@@ -95,7 +95,7 @@ def test_detect_untranslated_cjk() -> None:
         ("Aaaah! That hurts!", False),
         ("Wooooah... what is that?", False),
         ("* * *", False),
-        ("Vincent gripped the axe handle tightly...", False),
+        ("Minho gripped the axe handle tightly...", False),
     ],
 )
 def test_detect_repetition_loop(text: str, expected: bool) -> None:

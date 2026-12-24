@@ -1,6 +1,6 @@
 # webnovel-tl
 
-Context-aware Korean-to-English literary and webnovel translation pipeline targeting **8 GB consumer GPUs (4-bit Q4)** — combining a typed intermediate representation, rolling cross-chunk continuity conditioning, deterministic Layer 1 quality gates, calibrated Layer 2 rubric/pairwise evaluation, and a **2-Stage QLoRA SFT + On-Policy DPO** post-training stack for Gemma 4 and Qwen3.
+Context-aware Korean-to-English literary and webnovel translation pipeline targeting **consumer 8–16 GB GPUs (4-bit Q4)** — combining a typed intermediate representation, rolling cross-chunk continuity conditioning, deterministic Layer 1 quality gates, calibrated Layer 2 rubric/pairwise evaluation, and a **2-Stage QLoRA SFT + On-Policy DPO** post-training stack for Gemma 4 (`E4B` & `12B`) and Qwen3.
 
 > **Privacy & Data Notice:** All local books (`.epub`, `.pdf`), distilled training datasets (`data/`), model adapters (`models/`), checkpoints, and `.env` credentials are strictly excluded from this repository. Bundled JSONLs consist solely of small synthetic test fixtures (`4–49` segments) and aggregate benchmark reports. See [`data/README.md`](data/README.md) for the exact open-corpus recipe and synthetic training schema snippets.
 
@@ -18,15 +18,21 @@ All local models are evaluated in 4-bit NF4 single-pass non-thinking mode (`repe
 | Model | AIHub Drama | WMT24++ Literary | OOD Idiom | Webnovel Stress | Continuity | 5-Suite Avg |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Gemma-4-E4B-it` Base *(~4.5B eff., 8 GB class)* | 61.76 | 59.23 | 61.18 | 59.58 | 57.99 | 59.95 |
-| `Gemma-4-E4B-it` **Stage 1 General** *(r=32, 15.1k SFT)* | 65.10 | **61.02** | 58.03 | 55.21 | 63.60 | 60.59 |
-| `Gemma-4-E4B-it` **Stage 2 Fantasy** *(+3.2k Fantasy + Replay)* | **67.74** | 60.17 | 57.43 | 58.14 | 66.22 | 61.94 |
-| `Gemma-4-E4B-it` **Stage 3 On-Policy DPO** *(233 pairs)* | 67.66 | 60.40 | 57.47 | 58.37 | **66.53** | **62.09** |
+| `Gemma-4-E4B-it` **Stage 1 General** *(r=32, 15.1k SFT)* | 65.10 | 61.02 | 58.03 | 55.21 | 63.60 | 60.59 |
+| `Gemma-4-E4B-it` **Stage 2 Fantasy** *(+3.2k Fantasy + Replay)* | 67.74 | 60.17 | 57.43 | 58.14 | 66.22 | 61.94 |
+| `Gemma-4-E4B-it` **Stage 3 On-Policy DPO** *(233 pairs)* | 67.66 | 60.40 | 57.47 | 58.37 | 66.53 | **62.09** |
 | `Gemma-4-12B-it` Base *(zero-shot reference)* | 65.28 | 68.84 | 60.54 | 67.14 | 63.52 | 65.06 |
+| `Gemma-4-12B-it` **Stage 1 General** *(r=32, 12.5k balanced)* | 67.27 | 65.89 | 63.09 | 76.23 | 67.72 | 68.04 |
+| `Gemma-4-12B-it` **Stage 2 Fantasy** *(+3.2k Fantasy + Replay)* | 70.00 | 70.29 | 62.17 | 73.53 | 65.66 | 68.33 |
+| **`Gemma-4-12B-it` Stage 3 On-Policy DPO** *(237 pairs)* | **71.29** | **72.29** | **66.41** | **77.93** | **70.04** | **71.59** |
 | `Gemini 4 Hydrogen` *(frontier reference)* | 73.10 | 75.10 | 63.45 | 80.14 | 76.78 | 73.71 |
 
-Highlights from `Gemma-4-E4B-it` Stage 3 On-Policy DPO (next: scaling this proven 2-stage + DPO recipe to `Gemma-4-12B-it`):
-- **Beats `Gemma-4-12B-it` Base** on **AIHub Drama** (`67.66` vs `65.28`, `+5.90` over E4B Base, `68.1%` win rate, `75.9%` No-Omit) and **Long-Context Continuity** (`66.53` vs `63.52`, `+8.54` over E4B Base, `74.2%` win rate, `Completeness 4.09`, `Static=100`, `21/21` glossary adherence).
-- **Monotonic Stage 3 DPO polish across 4/5 suites** with zero regressions (`0` warnings across all `438` segments), raising Continuity (`+0.31`), Webnovel Stress (`+0.23`, `Pron/Tense 46.2% -> 50.1%`, `Fluency 3.74`, `RomSFX=0`, `20/20` glossary), WMT24++ Literary (`+0.23`, `chrF++ 48.43`, `0` slop), and OOD Idiom fluency (`3.70 -> 3.78`, beating `12B Base` `3.59`).
+Highlights across our two post-trained Gemma 4 models (`0` alignment warnings, `0` hard leaks, `0` Romanized SFX, and `100%` glossary adherence across all `438` segments):
+- **`Gemma-4-12B-it` Stage 3 On-Policy DPO (`71.59` avg, `+6.53` vs `12B Base`, `69.5%` avg pairwise win rate):**
+  - **Closes 75.5% of the gap to frontier `Gemini 4 Hydrogen` (`73.71`)** (`+6.53` out of `+8.65`), and **beats frontier `Gemini 4 Hydrogen` on OOD Idiom by `+2.96`** (`66.41` vs `63.45`).
+  - **Pure On-Policy DPO (`237` pairs, `lr=1e-5, 2 ep`) lifted all 5 suites simultaneously over Stage 2 (`+3.26` avg):** AIHub Drama (`70.00 -> 71.29`, `67.7%` win), WMT24++ Literary (`70.29 -> 72.29`, `72.4%` win, `Static=100`, `Flu=4.04`, `chrF++ 50.24`), OOD Idiom (`62.17 -> 66.41`, `65.6%` win), Webnovel Stress (`73.53 -> 77.93`, `+10.79` vs Base, `69.6%` win, `Static=100`, `20/20` glos), and Continuity (`65.66 -> 70.04`, `72.3%` win, `Static=100`, `chrF++ 52.64`, `21/21` glos).
+- **`Gemma-4-E4B-it` Stage 3 On-Policy DPO (`62.09` avg, 8 GB GPU class):**
+  - **Beats `Gemma-4-12B-it` Base** on **AIHub Drama** (`67.66` vs `65.28`, `68.1%` win) and **Long-Context Continuity** (`66.53` vs `63.52`, `74.2%` win, `Completeness 4.09`, `Static=100`, `21/21` glos).
 
 ---
 
@@ -47,6 +53,7 @@ flowchart LR
   - **Frozen `bf16` embedding preservation** (`scripts/colab_model_utils.py:_prepare_kbit_model_for_training`): avoids `peft.prepare_model_for_kbit_training`'s blind `fp32` upcast of Gemma 4's `~7 GB` per-layer embedding tables (`-7 GB` VRAM).
   - **Active-token-only 262k-vocab `lm_head` loss** (`_compute_masked_causal_lm_loss` for SFT; completion-slice `_sequence_logprob` for DPO, both with `final_logit_softcapping`): skips projecting the `~74%` masked `-100` prompt tokens (`0.00e+00` loss diff, `4x` logits VRAM reduction, peak `12–16 GB` at `sl=2560`).
   - **Text-decoder-only multimodal LoRA targeting** (`_resolve_lora_target_modules`): targets only `language_model` attention/MLP projections on multimodal Gemma 4 backbones, excluding vision/audio towers.
+  - **Adaptive GPU inference (`_choose_inference_plan` & `_load_inference_model`):** automatically selects `bf16`/`fp16` + `merge_and_unload()` with VRAM-aware length-sorted multi-prompt batching (and automatic OOM halving backoff) on 40–96 GB GPUs (`A100`/`H100`/`G4`), while falling back cleanly to 4-bit NF4 on 16–24 GB GPUs (`T4`/`L4`).
 - **Two-Layer Evaluation & RL Reward Environment (`webnovel_tl.rl_env`):**
   - **Layer 1 (Pure-stdlib deterministic hard gates):** alignment/paragraph count, active glossary adherence, Hanja parenthetical leaks, untranslated CJK, romanized/literal SFX, unbalanced quotes, length ratio outliers, pronoun gender mismatches, elder honorific downgrades, unexpected 1st-person shifts, repetition loops, MATTR lexical diversity, and narration tense drift.
   - **Layer 2 (Calibrated Decision API rubric + position-debiased A/B pairwise):** `continuity`, `standard`, and `general_prose` rubrics with deterministic SHA-256 sidecar score caching (`--scores-jsonl`, metadata/scores only — never stores passage text) for `$0` offline re-thresholding.
@@ -67,8 +74,8 @@ flowchart LR
 - `scripts/` — Training, distillation, filtering, DPO rollout/scoring, and Colab L4/T4 evaluation drivers
 - `benchmarks/` — Original synthetic Korean webnovel test suites (`24–48` segments) and historical baseline reports
 - `data/README.md` — Training corpus breakdown, filtering thresholds, and synthetic JSONL schema examples
-- `EXPERIMENTS.md` — Detailed chronological research log (Lessons #1–#36)
-- `tests/` — Unit and integration test suite (`336+` tests)
+- `EXPERIMENTS.md` — Detailed chronological research log (Lessons #1–#37)
+- `tests/` — Unit and integration test suite (`359` tests)
 
 ---
 

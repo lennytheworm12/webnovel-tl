@@ -41,9 +41,9 @@ def test_detect_romanized_sfx(text: str, expected: bool) -> None:
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ('"Hello there," Vincent said.', False),
+        ('"Hello there," Minho said.', False),
         ('“Wait a second,” he replied.', False),
-        ('"Hello there, Vincent said.', True),
+        ('"Hello there, Minho said.', True),
         ('“Missing closing quote.', True),
         ("He didn't think twice about Seoyeon's plan.", False),
     ],
@@ -56,13 +56,13 @@ def test_detect_unbalanced_quotes(text: str, expected: bool) -> None:
     ("raw", "translation", "expected"),
     [
         ("짧은 한국어 문장.", "Short.", None),
-        ("시로네는 차가운 겨울 바람을 맞으며 숲길을 천천히 걸어갔다.", "Too short.", "too_short"),
+        ("유진은 차가운 겨울 바람을 맞으며 숲길을 천천히 걸어갔다.", "Too short.", "too_short"),
         (
-            "빈센트는 도끼를 고쳐 쥐고 산비탈을 올랐다.",
-            "Vincent adjusted his grip on the heavy iron axe handle and began climbing up the steep, snow-covered mountain ridge toward the ancient forest clearing where tall pine trees swayed violently under dark storm clouds.",
+            "민호는 도끼를 고쳐 쥐고 산비탈을 올랐다.",
+            "Minho adjusted his grip on the heavy iron axe handle and began climbing up the steep, snow-covered mountain ridge toward the ancient forest clearing where tall pine trees swayed violently under dark storm clouds.",
             "too_long",
         ),
-        ("빈센트는 도끼를 고쳐 쥐고 산비탈을 올랐다.", "Vincent gripped his axe and climbed the mountain slope.", None),
+        ("민호는 도끼를 고쳐 쥐고 산비탈을 올랐다.", "Minho gripped his axe and climbed the mountain slope.", None),
         ("코렌은 조용히 문을 열고 미소를 지었다.", "“Morning,” Craith said.", None),
     ],
 )
@@ -134,7 +134,7 @@ def test_slop_tense_drift_and_mattr() -> None:
     assert (
         compute_narration_tense_drift(
             [
-                "Vincent walked into the cabin and sat down.",
+                "Minho walked into the cabin and sat down.",
                 "He looked at the ledger and closed the door.",
             ]
         )
@@ -143,7 +143,7 @@ def test_slop_tense_drift_and_mattr() -> None:
     assert (
         compute_narration_tense_drift(
             [
-                "Vincent walked into the cabin and sat down.",
+                "Minho walked into the cabin and sat down.",
                 "He walks toward the window and opens the shutter.",
             ]
         )

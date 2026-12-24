@@ -384,6 +384,25 @@ Scored with [`run_readability_eval.py`](scripts/run_readability_eval.py) (`--rub
       2. **Gentle DPO step (`final_mean_margin=+0.0388`, `acc=75%`):** `lr=5e-6` for 1 epoch (`59` steps) on `r=32` was intentionally conservative; for `12B` DPO next, use `lr=1e-5` or `2 epochs` to target `margin ~ +0.4..+0.8`.
       3. **Confirmed `~4.5B` lexical capacity wall via segment diff on `Webnovel Stress`:** E4B DPO's remaining losses to `12B Base` are pretrained Korean lexical/trope gaps rather than style (`검을 탄 채` -> *"on horseback"* vs 12B *"atop a sword"*; `큰소리치다` -> *"raise a loud voice"* vs 12B *"boast"*; dropped modifiers like `전설로만` / `검수`). E4B is complete as our 8 GB-class model; scaling the exact 2-stage + DPO pipeline to `Gemma-4-12B-it` is the direct path into the `70s+`.
 
+37. **`Gemma-4-12B-it` All-3-Stage Run (`Stage 1 General -> Stage 2 Fantasy -> Stage 3 Pure On-Policy DPO`) & Adaptive GPU Inference (`2026-12-24`, `~135 CU` A100-80GB, `$0.4316` judge, New All-Time Local High `71.59` Avg):**
+    - **Continuous 3-Stage A100-SXM4-80GB Run (`bs=8, grad_accum=2`, `r=32, alpha=64`, `131.1M` trainable / `1.08%`, `0` truncated across all stages):**
+      - **Stage 1 Balanced General SFT (`12,257` train / `250` val, `ted_narrative` trimmed `33.7% -> 20.0%`, `lr=5e-5`, 1 ep / `767` steps, `2h 30m`):** `train_loss=0.5997`, `eval_loss=0.5332`. Unlike E4B, 12B jumped immediately on Webnovel Stress (`+9.09` to `76.23`), Continuity (`+4.20` to `67.72`), and OOD Idiom (`+2.55` to `63.09`), hitting `68.04` avg (`+2.98` vs Base, `5/5` win rates `> 50%`).
+      - **Stage 2 Fantasy + General Replay SFT (`3,145` train / `64` val, `--init-adapter`, `lr=3e-5`, 1 ep / `197` steps, `35m 18s`):** `train_loss=0.5216`, `eval_loss=0.5240`. Rebounded WMT24++ Literary `+4.40` (`65.89 -> 70.29`, `Static=100`, `chrF++ 50.05`) and pushed AIHub Drama to `70.00`, beating `12B Base` on **all 5 suites** in both rubric (`68.33` avg) and pairwise win rate (`61.4%` avg).
+      - **Stage 3 Pure On-Policy DPO (`360 × 8 = 2,880` rollouts -> `237` curated pairs -> `lr=1e-5, 2 ep / 119 steps, beta=0.15, nll_weight=0.10`, `20m 24s`):** Scored all `2,880` rollouts locally in `43s` (`$0.2890`, `0` blocked, 100% SHA-256 cached) and re-thresholded offline at `$0` using per-domain floors (`min_margin=8.0`, `idiom>=66`, `ko_1930>=58`, `high_fantasy>=64`, `murim/system>=66`, `drama/dialogue>=70`) into **`237` pure on-policy pairs** (`mean chosen 74.21` vs `rejected 51.24`, `+22.97` margin across all 7 domains). Raising DPO calibration from E4B's conservative `lr=5e-6, 1 ep` (`margin=+0.0388`) to `lr=1e-5, 2 ep` produced a clean, decisive preference signal (`final_mean_loss=0.2406`, `final_mean_margin=+1.8475`, `acc=100%`).
+
+    | Model (`Gemma-4-12B-it`, NoThink) | `AIHub Drama` | `WMT24++ Literary` | `OOD Idiom` | `Webnovel Stress` | `Continuity` | `5-Suite Avg` |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `Gemma-4-12B-it` Base *(Anchor)* | `65.28` | `68.84` | `60.54` | `67.14` | `63.52` | `65.06` |
+    | `Gemma-4-12B-it` Stage 1 General | `67.27` | `65.89` | `63.09` | `76.23` | `67.72` | `68.04` |
+    | `Gemma-4-12B-it` Stage 2 Fantasy | `70.00` | `70.29` | `62.17` | `73.53` | `65.66` | `68.33` |
+    | **`Gemma-4-12B-it` Stage 3 DPO** | **`71.29`** *(`+6.01`, `67.7%` win)* | **`72.29`** *(`+3.45`, `72.4%` win, `Flu 4.04`)* | **`66.41`** *(`+5.87`, `65.6%` win)* | **`77.93`** *(`+10.79`, `69.6%` win, `Static=100`)* | **`70.04`** *(`+6.52`, `72.3%` win, `chrF 52.64`)* | **`71.59`** *(`+6.53`, `69.5%` avg win)* |
+    | `Gemini 4 Hydrogen` *(frontier ref.)* | `73.10` | `75.10` | `63.45` | `80.14` | `76.78` | `73.71` |
+
+    - **Key Findings & Infrastructure Upgrade:**
+      1. **Closes 75.5% of the gap to frontier `Gemini 4 Hydrogen` (`65.06 -> 71.59` vs `73.71`)** and **outperforms `Gemini 4 Hydrogen` on OOD Idiom by `+2.96`** (`66.41` vs `63.45`), with `100%` glossary adherence (`41/41`), `0` hard leaks, `0` Romanized SFX, and `Static=100.0` across Literary, Webnovel Stress, and Continuity.
+      2. **Pure On-Policy DPO delivered `+3.26` avg on top of Stage 2 SFT** — lifting **all 5 suites simultaneously** (`+4.40` Stress, `+4.38` Continuity, `+4.24` Idiom, `+2.00` Literary, `+1.29` Drama) and pushing pairwise win rates vs Base to `65.6%–72.4%` (`5/5` statistically significant).
+      3. **Inference bottleneck diagnosed & fixed (`359` tests passing):** Training all 3 stages took only `3h 25m`, while L4-oriented 4-bit eager `generate()` evals (`~3h`) + `bs=8` single-prompt DPO rollouts (`3h 47m`) used only `13/80 GB` VRAM. Upgraded `colab_model_utils.py`, `translate.py`, `run_ood_colab_eval.py`, and `generate_dpo_rollouts_colab.py` with adaptive `_choose_inference_plan` (`bf16`/`fp16` + `merge_and_unload()` + VRAM-aware length-sorted multi-prompt batching + CUDA OOM halving backoff on 40–96 GB GPUs, preserving safe 4-bit NF4 on 16–24 GB GPUs).
+
 ---
 
 ## 4. Reproducible Workflows & Environment Gotchas
@@ -441,10 +460,9 @@ python scripts/score_ood_suite.py
 
 ## 5. Next Steps to Pick Up From Here
 
-Current state: Lesson #36 is complete (`336` unit tests passing; `0` active Colab sessions). `Gemma-4-E4B-it` 3-stage post-training (`Stage 1 General -> Stage 2 Fantasy -> Stage 3 Pure On-Policy DPO`) finished at **`62.09`** 5-suite avg (`0` warnings across `438` segs), beating `Gemma-4-12B-it` Base on **AIHub Drama** (`67.66 vs 65.28`) and **Continuity** (`66.53 vs 63.52`).
+Current state: Lesson #37 is complete (`359` unit tests passing; `0` active Colab sessions). Both `Gemma-4-E4B-it` (`62.09` avg, 8 GB class) and `Gemma-4-12B-it` (`71.59` avg, `+6.53` vs `12B Base`, `69.5%` avg pairwise win rate, closing `75.5%` of the gap to frontier `Gemini 4 Hydrogen` `73.71` and beating it on OOD Idiom `66.41 vs 63.45`) have completed full 3-stage post-training (`Stage 1 Balanced General -> Stage 2 Fantasy + Replay -> Stage 3 Pure On-Policy DPO`), and eval/rollout scripts now automatically adapt to 40–96 GB GPUs via `bf16` merged weights + multi-prompt batching.
 
-Next milestone:
-1. **Scale Proven Balanced 2-Stage + On-Policy DPO Recipe to `google/gemma-4-12B-it`:**
-   - **Stage 1 General:** Train on the pre-built balanced `12,507`-example mix (`ted_narrative` trimmed `33.7% -> 20.0%`, `r=32, alpha=64`, gentle `lr=5e-5`, 1 epoch).
-   - **Stage 2 Fantasy + General Replay:** Continue via `--init-adapter` on the `3,209`-example fantasy+replay mix (`lr=3e-5`, 1 epoch).
-   - **Stage 3 Pure On-Policy DPO:** Reuse the untouched 360-prompt DPO pipeline with `lr=1e-5` / `1–2 epochs` (`beta=0.15, nll_weight=0.10`, targeting `margin ~ +0.4..+0.8`) — pushing `Gemma-4-12B-it` from `65.06` zero-shot into the `70–74+` frontier range.
+Next optional milestones:
+1. **Local Quantization & GGUF/Ollama Serving (`Gemma-4-12B-it` DPO):** Merge the Stage 3 DPO adapter into `bf16`, quantize to `Q4_K_M` / `Q6_K` GGUF, and verify end-to-end local translation throughput via `webnovel-tl translate`.
+2. **Round-2 Iterative On-Policy DPO (optional):** With the new adaptive `bf16 + merge_and_unload() + prompt_batch_size=8` rollout engine (~12–15 min instead of 3h 47m on an 80 GB A100), run a second on-policy DPO round specifically targeting `Continuity` (`70.04` -> `74+`) and `AIHub Drama` (`71.29` -> `73+`).
+3. **Scale to `Gemma-4-27B-it` (optional):** Apply the exact same balanced 2-stage + adaptive-inference DPO stack on an 80 GB A100 / 96 GB G4 to push past `Gemini 4 Hydrogen` (`73.71`) across all 5 suites.
