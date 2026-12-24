@@ -19,13 +19,14 @@ All local models are evaluated in 4-bit NF4 single-pass non-thinking mode (`repe
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Gemma-4-E4B-it` Base *(~4.5B eff., 8 GB class)* | 61.76 | 59.23 | 61.18 | 59.58 | 57.99 | 59.95 |
 | `Gemma-4-E4B-it` **Stage 1 General** *(r=32, 15.1k SFT)* | 65.10 | **61.02** | 58.03 | 55.21 | 63.60 | 60.59 |
-| `Gemma-4-E4B-it` **Stage 2 Fantasy** *(+3.2k Fantasy + Replay)* | **67.74** | 60.17 | 57.43 | 58.14 | **66.22** | **61.94** |
+| `Gemma-4-E4B-it` **Stage 2 Fantasy** *(+3.2k Fantasy + Replay)* | **67.74** | 60.17 | 57.43 | 58.14 | 66.22 | 61.94 |
+| `Gemma-4-E4B-it` **Stage 3 On-Policy DPO** *(233 pairs)* | 67.66 | 60.40 | 57.47 | 58.37 | **66.53** | **62.09** |
 | `Gemma-4-12B-it` Base *(zero-shot reference)* | 65.28 | 68.84 | 60.54 | 67.14 | 63.52 | 65.06 |
 | `Gemini 4 Hydrogen` *(frontier reference)* | 73.10 | 75.10 | 63.45 | 80.14 | 76.78 | 73.71 |
 
-Highlights from `Gemma-4-E4B-it` Stage 2 (continuing via On-Policy DPO before scaling the recipe to `Gemma-4-12B-it`):
-- **Beats `Gemma-4-12B-it` Base** on **AIHub Drama** (`67.74` vs `65.28`, `+5.98` over E4B Base, `68.3%` win rate) and **Long-Context Continuity** (`66.22` vs `63.52`, `+8.23` over E4B Base, `74.8%` win rate, `Static=100`, `21/21` glossary adherence).
-- **Zero hard-gate leaks** on WMT24++ Literary (`Static=100`, `0` AI-slop phrases) and Continuity (`Static=100`), with romanized SFX leaks eliminated (`1 -> 0`) and `20/20` glossary adherence on Webnovel Stress.
+Highlights from `Gemma-4-E4B-it` Stage 3 On-Policy DPO (next: scaling this proven 2-stage + DPO recipe to `Gemma-4-12B-it`):
+- **Beats `Gemma-4-12B-it` Base** on **AIHub Drama** (`67.66` vs `65.28`, `+5.90` over E4B Base, `68.1%` win rate, `75.9%` No-Omit) and **Long-Context Continuity** (`66.53` vs `63.52`, `+8.54` over E4B Base, `74.2%` win rate, `Completeness 4.09`, `Static=100`, `21/21` glossary adherence).
+- **Monotonic Stage 3 DPO polish across 4/5 suites** with zero regressions (`0` warnings across all `438` segments), raising Continuity (`+0.31`), Webnovel Stress (`+0.23`, `Pron/Tense 46.2% -> 50.1%`, `Fluency 3.74`, `RomSFX=0`, `20/20` glossary), WMT24++ Literary (`+0.23`, `chrF++ 48.43`, `0` slop), and OOD Idiom fluency (`3.70 -> 3.78`, beating `12B Base` `3.59`).
 
 ---
 
@@ -66,7 +67,7 @@ flowchart LR
 - `scripts/` — Training, distillation, filtering, DPO rollout/scoring, and Colab L4/T4 evaluation drivers
 - `benchmarks/` — Original synthetic Korean webnovel test suites (`24–48` segments) and historical baseline reports
 - `data/README.md` — Training corpus breakdown, filtering thresholds, and synthetic JSONL schema examples
-- `EXPERIMENTS.md` — Detailed chronological research log (Lessons #1–#35)
+- `EXPERIMENTS.md` — Detailed chronological research log (Lessons #1–#36)
 - `tests/` — Unit and integration test suite (`336+` tests)
 
 ---

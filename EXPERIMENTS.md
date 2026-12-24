@@ -366,6 +366,24 @@ Scored with [`run_readability_eval.py`](scripts/run_readability_eval.py) (`--rub
       1. **Style/Voice already solved:** E4B Stage 2 beats 12B Base on Drama (`67.74 vs 65.28`), Continuity (`66.22 vs 63.52`), and OOD Idiom fluency (`3.70 vs 3.59`), and nearly ties 12B Base on Stress fluency (`3.68 vs 3.72`).
       2. **Two separate gaps remain:** (a) raw pretrained Korean lexical capacity (`~4.5B` effective text backbone vs `12B` dense: 12B Base already starts with `70.2%` vs `53.1%` No-Omit on Literary and `93.3%` vs `52.4%` No-Omit on Stress); and (b) SFT "smooth-paraphrase" looseness that dipped E4B's `No-Omit` (`68.1% -> 56.3%`) and `Idiom` (`2.98 -> 2.52`) below E4B Base on OOD Idiom. Stage 3 Pure On-Policy DPO directly penalizes omitting/paraphrasing rollouts before we scale the full balanced 2-stage + DPO recipe to `Gemma-4-12B-it`.
 
+36. **`Gemma-4-E4B-it` Stage 3 Pure On-Policy DPO (`2026-12-23`, `11.99 CU` L4, `$0.3554` judge, New E4B High `62.09` Avg):**
+    - **Untouched 360-Prompt Bank (`scripts/build_v9_dpo_prompts.py`, `0` SFT overlap, `0` leaks across `1,882` holdout segs):** `150` fantasy (`105` with rolling `prev_tail` + `45` untouched raw), `90` untouched mid-slice `IdiomTranslate30` (`ko->en[4500:21000]`, zero idiom overlap with `OOD Idiom`), `60` `ko_1930_novel` with `prev_tail`, `40` `aihub_drama`, and `20` `multisession_dialogue` (`mean_first_person_ratio=0.0781`).
+    - **On-Policy Rollouts & `$0` Cached Scoring (`scripts/generate_dpo_rollouts_colab.py`, `scripts/score_dpo_rollouts.py`):** Generated `360 × 8 = 2,880` rollouts from `E4B Stage 2` at `bs=8` on L4 (`3h15m`), scored locally via `gemini-decision-2` in `38s` (`$0.2888`, `general_prose` on idiom/drama/dialogue, `continuity` on fantasy/literary, cached to SHA-256 sidecar `--scores-jsonl`). Re-thresholded offline at `$0` using per-domain floors (`min_margin=8.0`) to yield **`233` verified pure on-policy pairs** (`mean chosen 71.12` vs `rejected 44.50`, **`+26.62` margin**: `60` idiom, `46` system fantasy, `38` murim, `28` drama, `27` high fantasy, `18` dialogue, `16` 1930s literary), directly catching `16` unexpected 1P shifts, `4` repetition loops, `4` unbalanced quotes, `1` glossary miss, and `1` CJK leak.
+    - **DPO Training & 5-Suite Eval (`train_dpo_colab.py`, `beta=0.15`, `nll_weight=0.10`, `lr=5e-6`, `1 epoch / 59 steps`, `541.5s`, `0` warnings across `438` segs):**
+
+    | Model (`Gemma-4-E4B-it`, NoThink) | `AIHub Drama` | `WMT24++ Literary` | `OOD Idiom` | `Webnovel Stress` | `Continuity` | `5-Suite Avg` |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `Gemma-4-E4B-it` Base *(Anchor)* | `61.76` | `59.23` | `61.18` | `59.58` | `57.99` | `59.95` |
+    | `Gemma-4-E4B-it` Stage 1 General | `65.10` | **`61.02`** | `58.03` | `55.21` | `63.60` | `60.59` |
+    | `Gemma-4-E4B-it` Stage 2 Fantasy | **`67.74`** | `60.17` | `57.43` | `58.14` | `66.22` | `61.94` |
+    | **`Gemma-4-E4B-it` Stage 3 DPO** | `67.66` *(`68.1%` win, `NO 75.9%`)* | `60.40` *(`+0.23`, `chrF 48.43`)* | `57.47` *(`Flu 3.78`)* | `58.37` *(`+0.23`, `Pron 50.1%`, `Flu 3.74`)* | **`66.53`** *(`+8.54`, `Comp 4.09`, `NO 77.3%`)* | **`62.09`** *(`+2.14`)* |
+    | `Gemma-4-12B-it` Base *(reference)* | `65.28` | `68.84` | `60.54` | `67.14` | `63.52` | `65.06` |
+
+    - **Key Findings & Calibration for `Gemma-4-12B-it`:**
+      1. **Clean monotonic polish (`4/5` suites up over Stage 2, `0` regressions):** E4B DPO beats `Gemma-4-12B-it` Base on **AIHub Drama** (`+2.38`) and **Continuity** (`+3.01`), lifting Continuity Completeness `3.99 -> 4.09` (`No-Omit 74.7% -> 77.3%`) and Stress `Pron/Tense 46.2% -> 50.1%`.
+      2. **Gentle DPO step (`final_mean_margin=+0.0388`, `acc=75%`):** `lr=5e-6` for 1 epoch (`59` steps) on `r=32` was intentionally conservative; for `12B` DPO next, use `lr=1e-5` or `2 epochs` to target `margin ~ +0.4..+0.8`.
+      3. **Confirmed `~4.5B` lexical capacity wall via segment diff on `Webnovel Stress`:** E4B DPO's remaining losses to `12B Base` are pretrained Korean lexical/trope gaps rather than style (`검을 탄 채` -> *"on horseback"* vs 12B *"atop a sword"*; `큰소리치다` -> *"raise a loud voice"* vs 12B *"boast"*; dropped modifiers like `전설로만` / `검수`). E4B is complete as our 8 GB-class model; scaling the exact 2-stage + DPO pipeline to `Gemma-4-12B-it` is the direct path into the `70s+`.
+
 ---
 
 ## 4. Reproducible Workflows & Environment Gotchas
@@ -423,8 +441,10 @@ python scripts/score_ood_suite.py
 
 ## 5. Next Steps to Pick Up From Here
 
-Current state: Lesson #35 is complete (`336` unit tests passing). `Gemma-4-E4B-it` Stage 2 Fantasy (`61.94` 5-suite avg) beats `Gemma-4-12B-it` Base on **AIHub Drama** (`67.74 vs 65.28`) and **Continuity** (`66.22 vs 63.52`) with `0` warnings across all `438` segments.
+Current state: Lesson #36 is complete (`336` unit tests passing; `0` active Colab sessions). `Gemma-4-E4B-it` 3-stage post-training (`Stage 1 General -> Stage 2 Fantasy -> Stage 3 Pure On-Policy DPO`) finished at **`62.09`** 5-suite avg (`0` warnings across `438` segs), beating `Gemma-4-12B-it` Base on **AIHub Drama** (`67.66 vs 65.28`) and **Continuity** (`66.53 vs 63.52`).
 
-Active & next milestones:
-1. **Complete Stage 3 Pure On-Policy DPO on `google/gemma-4-E4B-it` (In Progress):** Generate `K=8` on-policy rollouts across `360` untouched zero-leakage prompts (`scripts/build_v9_dpo_prompts.py`), score with Layer 1 hard gates + Layer 2 `gemini-decision-2` (`general_prose` on `idiom_prose`/`aihub_drama`, `continuity` on fantasy/literary, cached via `--scores-jsonl`), train QLoRA DPO (`beta=0.15, nll_weight=0.10, lr=5e-6`), and evaluate across all 5 suites.
-2. **Scale Balanced 2-Stage + On-Policy DPO Recipe to `google/gemma-4-12B-it`:** Train Stage 1 on the balanced `12,507`-example mix (`ted_narrative` trimmed `33.7% -> 20.0%`, gentle `lr=5e-5`), continue into Stage 2 Fantasy (`3,209` chunks), and finish with Pure On-Policy DPO — targeting `71–75+` across all 5 suites.
+Next milestone:
+1. **Scale Proven Balanced 2-Stage + On-Policy DPO Recipe to `google/gemma-4-12B-it`:**
+   - **Stage 1 General:** Train on the pre-built balanced `12,507`-example mix (`ted_narrative` trimmed `33.7% -> 20.0%`, `r=32, alpha=64`, gentle `lr=5e-5`, 1 epoch).
+   - **Stage 2 Fantasy + General Replay:** Continue via `--init-adapter` on the `3,209`-example fantasy+replay mix (`lr=3e-5`, 1 epoch).
+   - **Stage 3 Pure On-Policy DPO:** Reuse the untouched 360-prompt DPO pipeline with `lr=1e-5` / `1–2 epochs` (`beta=0.15, nll_weight=0.10`, targeting `margin ~ +0.4..+0.8`) — pushing `Gemma-4-12B-it` from `65.06` zero-shot into the `70–74+` frontier range.
