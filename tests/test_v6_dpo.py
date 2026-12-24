@@ -1436,6 +1436,29 @@ def test_build_v9_dpo_prompts_disjointness_and_idiom_exclusion() -> None:
     assert "꼬리 관용구" not in joined
     assert "머리 구간" not in joined
 
+    # 3. collect_prompt_source_norms extracts normalized paragraphs for Round-2 exclusion
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        prior_p = Path(td) / "r1_prompts.jsonl"
+        prior_p.write_text(
+            json.dumps(
+                {
+                    "case_id": "r1_001",
+                    "chunk_index": 0,
+                    "domain": "local_murim",
+                    "source_paragraphs": ["  이미   사용된 문장입니다. ", "두 번째 라운드 제외 문장."],
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ex = mod.collect_prompt_source_norms([prior_p, Path(td) / "missing.jsonl"])
+        assert "이미 사용된 문장입니다." in ex
+        assert "두 번째 라운드 제외 문장." in ex
+        assert len(ex) == 2
+
 
 @pytest.mark.parametrize(
     ("model_id", "expected_b"),
@@ -1667,6 +1690,104 @@ def test_translate_paragraphs_batches_only_when_rolling_tail_zero() -> None:
     assert b_tail.single_calls == 3
     assert len(res_tail.translations) == 6
     assert res_tail.warnings == ()
+
+
+def test_select_dpo_pair_near_miss_vs_worst_and_fallback() -> None:
+    from webnovel_tl import ChunkContext, SourceLang, select_dpo_pair
+    from webnovel_tl.rl_env import HardGateResult, RewardBreakdown
+
+    ctx = ChunkContext(
+        case_id="nm_test",
+        chunk_index=0,
+        source_paragraphs=("그는 칼을 뽑았다.",),
+        prev_tail=(),
+        glossary=(),
+        prev_summary="",
+        source_lang=SourceLang.KO,
+        genre="murim",
+    )
+
+    def _bd(score: float, passed: bool, violations: tuple[str, ...] = ()) -> RewardBreakdown:
+        return RewardBreakdown(
+            hard_gates=HardGateResult(passed=passed, violations=violations, penalty=0.0 if passed else 30.0),
+            static_score=100.0 if passed else 60.0,
+            continuity_score=None,
+            fluency_score=None,
+            voice_score=None,
+            completeness_score=None,
+            rubric_score=score,
+            total_reward=score,
+        )
+
+    candidates = [
+        (["He drew his blade in one fluid motion."], _bd(83.0, True)),
+        (["He pulled out his sword stiffly."], _bd(66.0, True)),
+        (["He drew his blade cleanly."], _bd(79.0, True)),
+        (["He sword drew!!! (劍)"], _bd(31.0, False, ("hanja_paren_leak",))),
+    ]
+
+    p_worst = select_dpo_pair(ctx, candidates, min_reward_margin=8.0, reject_strategy="worst")
+    assert p_worst is not None
+    assert p_worst.chosen_reward == 83.0
+    assert p_worst.rejected_reward == 31.0
+    assert p_worst.rejected_violations == ("hanja_paren_leak",)
+
+    # ALMA-R near_miss prefers the stiff-but-clean 66.0 candidate over the 31.0 glitch
+    p_nm = select_dpo_pair(ctx, candidates, min_reward_margin=8.0, reject_strategy="near_miss")
+    assert p_nm is not None
+    assert p_nm.chosen_reward == 83.0
+    assert p_nm.rejected_reward == 66.0
+    assert p_nm.rejected_violations == ()
+
+    # When no clean candidate clears min_reward_margin, near_miss falls back cleanly to worst
+    tight_candidates = [
+        (["He drew his blade in one fluid motion."], _bd(83.0, True)),
+        (["He drew his blade cleanly."], _bd(80.0, True)),
+        (["He sword drew!!! (劍)"], _bd(31.0, False, ("hanja_paren_leak",))),
+    ]
+    p_fb = select_dpo_pair(ctx, tight_candidates, min_reward_margin=8.0, reject_strategy="near_miss")
+    assert p_fb is not None
+    assert p_fb.rejected_reward == 31.0
+    assert p_fb.rejected_violations == ("hanja_paren_leak",)
+
+    with pytest.raises(ValueError, match="reject_strategy"):
+        select_dpo_pair(ctx, candidates, reject_strategy="random")
+
+
+def test_compute_dpo_loss_cpo_mode_and_validation() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    dpo_mod = _load_script("train_dpo_colab.py")
+
+    pi_c = torch.tensor(-20.0, requires_grad=True)
+    pi_r = torch.tensor(-30.0, requires_grad=True)
+
+    # CPO: reference-free, length-normalized preference loss + chosen-NLL anchor
+    loss_cpo, metrics = dpo_mod.compute_dpo_loss(
+        pi_c,
+        pi_r,
+        beta=1.0,
+        nll_weight=0.5,
+        chosen_token_count=10,
+        rejected_token_count=10,
+        loss_type="cpo",
+    )
+    avg_c = -2.0
+    avg_r = -3.0
+    expected = float(-F.logsigmoid(torch.tensor(1.0 * (avg_c - avg_r))).item() + 0.5 * (-avg_c))
+    assert abs(float(loss_cpo.item()) - expected) < 1e-5
+    assert metrics["accuracy"] == 1.0
+    assert abs(metrics["reward_margin"] - 1.0) < 1e-5
+    loss_cpo.backward()
+    assert pi_c.grad is not None and pi_r.grad is not None
+
+    # DPO requires ref logprobs; invalid loss_type raises
+    with pytest.raises(ValueError, match="ref_chosen_logp"):
+        dpo_mod.compute_dpo_loss(pi_c.detach(), pi_r.detach(), loss_type="dpo")
+    with pytest.raises(ValueError, match="loss_type"):
+        dpo_mod.compute_dpo_loss(pi_c.detach(), pi_r.detach(), loss_type="simpo")
+
 
 
 

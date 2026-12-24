@@ -471,6 +471,9 @@ def assert_valid_preference_pair(pair: PreferencePair) -> None:
         raise PreferenceVerificationError(violations)
 
 
+VALID_REJECT_STRATEGIES: frozenset[str] = frozenset({"worst", "near_miss"})
+
+
 def select_dpo_pair(
     ctx: ChunkContext,
     scored_candidates: Sequence[tuple[Sequence[str], RewardBreakdown]],
@@ -479,10 +482,23 @@ def select_dpo_pair(
     candidate_reasonings: Sequence[str] | None = None,
     thinking_mode: bool = False,
     concise_thinking_hint: bool = False,
+    reject_strategy: str = "worst",
 ) -> PreferencePair | None:
-    """Select one clean (chosen, rejected) DPO pair from scored chunk rollouts."""
+    """Select one clean (chosen, rejected) DPO pair from scored chunk rollouts.
+
+    ``reject_strategy`` controls how the negative candidate is chosen:
+    - ``"worst"`` (default): lowest-scoring candidate overall (preferring gate failures on ties).
+    - ``"near_miss"`` (ALMA-R style): lowest-scoring *clean gate-passing* candidate that still
+      clears ``min_reward_margin`` below ``chosen`` (contrasting great prose against stiff-but-valid
+      near-misses instead of 1-in-8 formatting glitches), falling back to ``"worst"`` only when no
+      clean near-miss qualifies.
+    """
     if min_reward_margin <= 0.0:
         raise ValueError(f"min_reward_margin must be > 0, got {min_reward_margin}")
+    if reject_strategy not in VALID_REJECT_STRATEGIES:
+        raise ValueError(
+            f"reject_strategy must be one of {sorted(VALID_REJECT_STRATEGIES)}, got {reject_strategy!r}"
+        )
     if candidate_reasonings is not None and len(candidate_reasonings) != len(scored_candidates):
         raise ValueError(
             f"candidate_reasonings length ({len(candidate_reasonings)}) must match "
@@ -510,15 +526,33 @@ def select_dpo_pair(
         return None
 
     chosen_paras, chosen_bd, chosen_reason = max(clean, key=lambda item: item[1].total_reward)
-    rejected_paras, rejected_bd, rejected_reason = min(
-        items,
-        key=lambda item: (item[1].total_reward, 0 if not item[1].hard_gates.passed else 1),
-    )
+    chosen_text = format_numbered_chunk(chosen_paras)
+
+    if reject_strategy == "near_miss":
+        clean_near_misses = [
+            item
+            for item in clean
+            if (chosen_bd.total_reward - item[1].total_reward) >= min_reward_margin
+            and format_numbered_chunk(item[0]) != chosen_text
+        ]
+        if clean_near_misses:
+            rejected_paras, rejected_bd, rejected_reason = min(
+                clean_near_misses, key=lambda item: item[1].total_reward
+            )
+        else:
+            rejected_paras, rejected_bd, rejected_reason = min(
+                items,
+                key=lambda item: (item[1].total_reward, 0 if not item[1].hard_gates.passed else 1),
+            )
+    else:
+        rejected_paras, rejected_bd, rejected_reason = min(
+            items,
+            key=lambda item: (item[1].total_reward, 0 if not item[1].hard_gates.passed else 1),
+        )
 
     if chosen_bd.total_reward - rejected_bd.total_reward < min_reward_margin:
         return None
 
-    chosen_text = format_numbered_chunk(chosen_paras)
     rejected_text = format_numbered_chunk(rejected_paras)
     if chosen_text == rejected_text:
         return None

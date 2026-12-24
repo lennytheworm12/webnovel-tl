@@ -65,6 +65,23 @@ def collect_sft_source_norms(sft_paths: Sequence[Path]) -> set[str]:
     return norms
 
 
+def collect_prompt_source_norms(prompt_paths: Sequence[Path]) -> set[str]:
+    """Extract normalized Korean source paragraphs from prior DPO prompt JSONL files."""
+    norms: set[str] = set()
+    for path in prompt_paths:
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            for para in obj.get("source_paragraphs") or ():
+                n = _norm_ws(str(para))
+                if n:
+                    norms.add(n)
+    return norms
+
+
 def collect_local_holdout_texts(holdout_scenes_path: Path | None) -> list[str]:
     """Load Korean paragraphs from local blind holdout_scenes.jsonl when present."""
     if holdout_scenes_path is None or not holdout_scenes_path.is_file():
@@ -397,6 +414,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--novel-1930-tail", type=int, default=60)
     parser.add_argument("--aihub-drama-raw", type=int, default=40)
     parser.add_argument("--multisession-raw", type=int, default=20)
+    parser.add_argument(
+        "--exclude-prompts-jsonl",
+        action="append",
+        default=[],
+        help="Repeatable prior DPO prompt JSONL whose source paragraphs must be strictly excluded.",
+    )
     parser.add_argument("--seed", type=int, default=2040)
     args = parser.parse_args(argv)
 
@@ -406,6 +429,9 @@ def main(argv: list[str] | None = None) -> int:
         data_dir / "v9_gemma4" / "v9_fantasy_stage2.jsonl",
     ]
     sft_norms = collect_sft_source_norms(sft_paths)
+    excluded_prompt_paths = [Path(p) for p in args.exclude_prompts_jsonl if str(p).strip()]
+    excluded_prompt_norms = collect_prompt_source_norms(excluded_prompt_paths)
+    blocked_norms = sft_norms | excluded_prompt_norms
 
     public_holdouts = load_all_holdout_texts(_REPO_ROOT)
     local_holdouts = collect_local_holdout_texts(data_dir / "v9_gemma4" / "holdout_scenes.jsonl")
@@ -447,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
                 fantasy_translated,
                 bucket=bucket,
                 target=n_tail,
-                sft_norms=sft_norms,
+                sft_norms=blocked_norms,
                 holdout_norm=holdout_norm,
                 holdout_subs=holdout_subs,
                 domain_glossary=domain_glossary,
@@ -462,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
                 bucket=bucket,
                 target=n_raw,
                 skip_scene_ids=translated_fantasy_sids,
-                sft_norms=sft_norms,
+                sft_norms=blocked_norms,
                 holdout_norm=holdout_norm,
                 holdout_subs=holdout_subs,
                 domain_glossary=domain_glossary,
@@ -477,7 +503,7 @@ def main(argv: list[str] | None = None) -> int:
             select_mid_idiom_prompts(
                 idiom_rows,
                 target=args.idiom_target,
-                sft_norms=sft_norms,
+                sft_norms=blocked_norms,
                 holdout_norm=holdout_norm,
                 holdout_subs=holdout_subs,
                 domain_glossary=domain_glossary,
@@ -491,7 +517,7 @@ def main(argv: list[str] | None = None) -> int:
             general_translated,
             bucket="ko_1930_novel",
             target=args.novel_1930_tail,
-            sft_norms=sft_norms,
+            sft_norms=blocked_norms,
             holdout_norm=holdout_norm,
             holdout_subs=holdout_subs,
             domain_glossary=domain_glossary,
@@ -506,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
             bucket="aihub_drama",
             target=args.aihub_drama_raw,
             skip_scene_ids=translated_general_sids,
-            sft_norms=sft_norms,
+            sft_norms=blocked_norms,
             holdout_norm=holdout_norm,
             holdout_subs=holdout_subs,
             domain_glossary=domain_glossary,
@@ -520,7 +546,7 @@ def main(argv: list[str] | None = None) -> int:
             bucket="multisession_dialogue",
             target=args.multisession_raw,
             skip_scene_ids=translated_general_sids,
-            sft_norms=sft_norms,
+            sft_norms=blocked_norms,
             holdout_norm=holdout_norm,
             holdout_subs=holdout_subs,
             domain_glossary=domain_glossary,
@@ -531,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
 
     prompts = _interleave_by_domain(prompts)
 
-    # Strict dual-leakage verification: zero overlap with any holdout AND zero overlap with SFT
+    # Strict triple-leakage verification: zero overlap with holdouts, SFT, or excluded DPO prompts
     assert_no_prompt_leakage(prompts, all_holdouts)
     sft_overlap = sum(
         1
@@ -541,6 +567,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     if sft_overlap > 0:
         raise ValueError(f"SFT overlap detected in DPO prompts: {sft_overlap} paragraph(s)")
+    prior_prompt_overlap = sum(
+        1
+        for ctx, _dom in prompts
+        for para in ctx.source_paragraphs
+        if _norm_ws(para) in excluded_prompt_norms
+    )
+    if prior_prompt_overlap > 0:
+        raise ValueError(
+            f"Prior DPO prompt overlap detected: {prior_prompt_overlap} paragraph(s)"
+        )
 
     out_path = Path(args.output_jsonl)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -568,6 +604,7 @@ def main(argv: list[str] | None = None) -> int:
             4,
         ),
         "sft_overlap_paragraphs": sft_overlap,
+        "excluded_prompt_overlap_paragraphs": prior_prompt_overlap,
         "holdout_texts_checked": len(all_holdouts),
     }
     sum_path = Path(args.summary_json)

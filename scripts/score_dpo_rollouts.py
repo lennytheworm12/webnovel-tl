@@ -213,6 +213,7 @@ def score_prompt_rollouts(
     min_margin: float = 5.0,
     min_chosen_reward: float = 0.0,
     rubric_mode: str = "continuity",
+    reject_strategy: str = "worst",
     max_preferred_think_tokens: int = 450,
     score_cache: Mapping[RolloutCacheKey, Mapping[str, Any]] | None = None,
     cache_out: dict[RolloutCacheKey, dict[str, Any]] | None = None,
@@ -306,6 +307,7 @@ def score_prompt_rollouts(
         candidate_reasonings=reasonings if thinking_mode else None,
         thinking_mode=thinking_mode,
         concise_thinking_hint=concise_thinking_hint,
+        reject_strategy=reject_strategy,
     )
     dropped_low_chosen = False
     if pair is not None and min_chosen_reward > 0.0 and pair.chosen_reward < min_chosen_reward:
@@ -482,6 +484,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-margin", type=float, default=5.0)
     parser.add_argument("--min-chosen-reward", type=float, default=0.0)
     parser.add_argument(
+        "--reject-strategy",
+        choices=["worst", "near_miss"],
+        default="worst",
+        help="Negative rollout selection: 'worst' (min overall) or 'near_miss' (ALMA-R clean near-miss first).",
+    )
+    parser.add_argument(
         "--domain-rubric",
         action="append",
         default=[],
@@ -577,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
             min_margin=args.min_margin,
             min_chosen_reward=min_chosen,
             rubric_mode=rubric_mode,
+            reject_strategy=args.reject_strategy,
             max_preferred_think_tokens=args.max_preferred_think_tokens,
             score_cache=score_cache if scores_path is not None else None,
             cache_out=local_cache if scores_path is not None else None,
@@ -665,12 +674,14 @@ def main(argv: list[str] | None = None) -> int:
     summary: dict[str, Any] = {
         "thinking_mode": args.thinking_mode,
         "concise_thinking": concise_hint,
+        "reject_strategy": args.reject_strategy,
         "min_margin": args.min_margin,
         "min_chosen_reward": args.min_chosen_reward,
         "domain_rubrics": domain_rubrics,
         "domain_min_chosen_rewards": domain_min_chosen,
         "total_prompts": len(records),
         "pairs_kept": len(pairs),
+        "clean_rejected_pairs": sum(1 for p in pairs if not p.rejected_violations),
         "keep_rate_pct": round(len(pairs) / len(records) * 100.0, 2) if records else 0.0,
         "all_failed_gates_prompts": all_failed_gates,
         "dropped_low_chosen_prompts": dropped_low_chosen,

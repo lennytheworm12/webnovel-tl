@@ -225,34 +225,59 @@ def _encode_dpo_pair(
     }
 
 
+VALID_LOSS_TYPES: frozenset[str] = frozenset({"dpo", "cpo"})
+
+
 def compute_dpo_loss(
     policy_chosen_logp: Any,
     policy_rejected_logp: Any,
-    ref_chosen_logp: Any,
-    ref_rejected_logp: Any,
+    ref_chosen_logp: Any = None,
+    ref_rejected_logp: Any = None,
     *,
     beta: float = 0.1,
     nll_weight: float = 0.05,
     chosen_token_count: int = 1,
+    rejected_token_count: int = 1,
+    loss_type: str = "dpo",
 ) -> tuple[Any, dict[str, float]]:
-    """Compute Rafailov et al. DPO loss plus optional chosen-NLL regularizer."""
+    """Compute Rafailov DPO (+ optional chosen-NLL) or ALMA-R reference-free CPO loss."""
     import torch.nn.functional as F
 
-    chosen_delta = policy_chosen_logp - ref_chosen_logp
-    rejected_delta = policy_rejected_logp - ref_rejected_logp
-    logits = beta * (chosen_delta - rejected_delta)
-    dpo_loss = -F.logsigmoid(logits)
-    if nll_weight > 0.0:
-        nll_loss = -policy_chosen_logp / max(1, chosen_token_count)
-        total_loss = dpo_loss + nll_weight * nll_loss
-    else:
-        total_loss = dpo_loss
+    if loss_type not in VALID_LOSS_TYPES:
+        raise ValueError(
+            f"loss_type must be one of {sorted(VALID_LOSS_TYPES)}, got {loss_type!r}"
+        )
 
-    chosen_r = float((beta * chosen_delta).detach().item())
-    rejected_r = float((beta * rejected_delta).detach().item())
+    c_tok = max(1, int(chosen_token_count))
+    r_tok = max(1, int(rejected_token_count))
+
+    if loss_type == "cpo":
+        avg_chosen = policy_chosen_logp / c_tok
+        avg_rejected = policy_rejected_logp / r_tok
+        logits = beta * (avg_chosen - avg_rejected)
+        pref_loss = -F.logsigmoid(logits)
+        nll_loss = -avg_chosen
+        total_loss = (pref_loss + nll_weight * nll_loss) if nll_weight > 0.0 else pref_loss
+        chosen_r = float((beta * avg_chosen).detach().item())
+        rejected_r = float((beta * avg_rejected).detach().item())
+    else:
+        if ref_chosen_logp is None or ref_rejected_logp is None:
+            raise ValueError("loss_type='dpo' requires ref_chosen_logp and ref_rejected_logp")
+        chosen_delta = policy_chosen_logp - ref_chosen_logp
+        rejected_delta = policy_rejected_logp - ref_rejected_logp
+        logits = beta * (chosen_delta - rejected_delta)
+        pref_loss = -F.logsigmoid(logits)
+        if nll_weight > 0.0:
+            nll_loss = -policy_chosen_logp / c_tok
+            total_loss = pref_loss + nll_weight * nll_loss
+        else:
+            total_loss = pref_loss
+        chosen_r = float((beta * chosen_delta).detach().item())
+        rejected_r = float((beta * rejected_delta).detach().item())
+
     metrics = {
         "loss": float(total_loss.detach().item()),
-        "dpo_loss": float(dpo_loss.detach().item()),
+        "dpo_loss": float(pref_loss.detach().item()),
         "chosen_reward": chosen_r,
         "rejected_reward": rejected_r,
         "reward_margin": chosen_r - rejected_r,
@@ -309,6 +334,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--init-adapter", default=None)
     parser.add_argument("--dpo-jsonl", required=True)
     parser.add_argument("--thinking-mode", choices=["off", "on"], default="off")
+    parser.add_argument(
+        "--loss-type",
+        choices=["dpo", "cpo"],
+        default="dpo",
+        help="Preference objective: 'dpo' (Rafailov DPO + chosen-NLL) or 'cpo' (ALMA-R reference-free length-normalized CPO).",
+    )
     parser.add_argument("--beta", type=float, default=0.1)
     parser.add_argument("--nll-weight", type=float, default=0.05)
     parser.add_argument("--lr", type=float, default=1e-5)
@@ -424,16 +455,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[dpo] Loading initial reference adapter {args.init_adapter}...", flush=True)
         model = PeftModel.from_pretrained(model, args.init_adapter, is_trainable=True)
 
-    # 1. Precompute frozen reference log-probabilities once before DPO updates
+    # 1. Precompute frozen reference log-probabilities once before DPO updates (skipped for CPO)
     model.eval()
     _set_use_cache(model, False)
-    print("[dpo] Precomputing reference log-probabilities...", flush=True)
-    with torch.no_grad():
+    if args.loss_type == "cpo":
+        print("[cpo] Skipping reference log-probability pass (reference-free ALMA-R CPO)...", flush=True)
         for item in encoded_pairs:
-            c_t = torch.tensor([item["chosen_ids"]], device=model.device, dtype=torch.long)
-            r_t = torch.tensor([item["rejected_ids"]], device=model.device, dtype=torch.long)
-            item["ref_chosen_logp"] = float(_sequence_logprob(model, c_t, item["loss_start_len"]).item())
-            item["ref_rejected_logp"] = float(_sequence_logprob(model, r_t, item["loss_start_len"]).item())
+            item["ref_chosen_logp"] = None
+            item["ref_rejected_logp"] = None
+    else:
+        print("[dpo] Precomputing reference log-probabilities...", flush=True)
+        with torch.no_grad():
+            for item in encoded_pairs:
+                c_t = torch.tensor([item["chosen_ids"]], device=model.device, dtype=torch.long)
+                r_t = torch.tensor([item["rejected_ids"]], device=model.device, dtype=torch.long)
+                item["ref_chosen_logp"] = float(_sequence_logprob(model, c_t, item["loss_start_len"]).item())
+                item["ref_rejected_logp"] = float(_sequence_logprob(model, r_t, item["loss_start_len"]).item())
 
     # 2. Prepare trainable QLoRA policy (if starting from Base, attach fresh LoRA)
     _set_use_cache(model, False)
@@ -518,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
                 beta=args.beta,
                 nll_weight=args.nll_weight,
                 chosen_token_count=max(1, len(item["chosen_ids"]) - l_start),
+                rejected_token_count=max(1, len(item["rejected_ids"]) - l_start),
+                loss_type=args.loss_type,
             )
             (loss / max(1, args.grad_accum)).backward()
             step_logs.append(m)
@@ -553,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
         "base_model": args.base_model,
         "init_adapter": args.init_adapter,
         "thinking_mode": args.thinking_mode,
+        "loss_type": args.loss_type,
         "lora_r": lora_r,
         "lora_alpha": lora_alpha,
         "lora_target_modules": lora_target_modules,
