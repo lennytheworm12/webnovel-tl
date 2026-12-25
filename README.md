@@ -2,6 +2,8 @@
 
 Context-aware Korean-to-English literary and webnovel translation pipeline targeting **consumer 8–16 GB GPUs (4-bit Q4)** — combining a typed intermediate representation, rolling cross-chunk continuity conditioning, deterministic Layer 1 quality gates, calibrated Layer 2 rubric/pairwise evaluation, and a **2-Stage QLoRA SFT + On-Policy DPO** post-training stack for Gemma 4 (`E4B` & `12B`) and Qwen3.
 
+**[12B research roadmap](ROADMAP.md)** · Ten experiments for contributors, from scaling preference data to testing when a second pass improves a chapter. Each includes a control and a result to report. See the [experiment log](EXPERIMENTS.md) for completed runs.
+
 > **Privacy & Data Notice:** All local books (`.epub`, `.pdf`), distilled training datasets (`data/`), model adapters (`models/`), checkpoints, and `.env` credentials are strictly excluded from this repository. Bundled JSONLs consist solely of small synthetic test fixtures (`4–49` segments) and aggregate benchmark reports. See [`data/README.md`](data/README.md) for the exact open-corpus recipe and synthetic training schema snippets.
 
 ---
