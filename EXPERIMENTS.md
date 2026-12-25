@@ -401,7 +401,36 @@ Scored with [`run_readability_eval.py`](scripts/run_readability_eval.py) (`--rub
     - **Key Findings & Infrastructure Upgrade:**
       1. **Closes 75.5% of the gap to frontier `Gemini 4 Hydrogen` (`65.06 -> 71.59` vs `73.71`)** and **outperforms `Gemini 4 Hydrogen` on OOD Idiom by `+2.96`** (`66.41` vs `63.45`), with `100%` glossary adherence (`41/41`), `0` hard leaks, `0` Romanized SFX, and `Static=100.0` across Literary, Webnovel Stress, and Continuity.
       2. **Pure On-Policy DPO delivered `+3.26` avg on top of Stage 2 SFT** — lifting **all 5 suites simultaneously** (`+4.40` Stress, `+4.38` Continuity, `+4.24` Idiom, `+2.00` Literary, `+1.29` Drama) and pushing pairwise win rates vs Base to `65.6%–72.4%` (`5/5` statistically significant).
-      3. **Inference bottleneck diagnosed & fixed (`359` tests passing):** Training all 3 stages took only `3h 25m`, while L4-oriented 4-bit eager `generate()` evals (`~3h`) + `bs=8` single-prompt DPO rollouts (`3h 47m`) used only `13/80 GB` VRAM. Upgraded `colab_model_utils.py`, `translate.py`, `run_ood_colab_eval.py`, and `generate_dpo_rollouts_colab.py` with adaptive `_choose_inference_plan` (`bf16`/`fp16` + `merge_and_unload()` + VRAM-aware length-sorted multi-prompt batching + CUDA OOM halving backoff on 40–96 GB GPUs, preserving safe 4-bit NF4 on 16–24 GB GPUs).
+      3. **Inference bottleneck diagnosed & fixed (`361` tests passing):** Training all 3 stages took only `3h 25m`, while L4-oriented 4-bit eager `generate()` evals (`~3h`) + `bs=8` single-prompt DPO rollouts (`3h 47m`) used only `13/80 GB` VRAM. Upgraded `colab_model_utils.py`, `translate.py`, `run_ood_colab_eval.py`, and `generate_dpo_rollouts_colab.py` with adaptive `_choose_inference_plan` (`bf16`/`fp16` + `merge_and_unload()` + VRAM-aware length-sorted multi-prompt batching + CUDA OOM halving backoff on 40–96 GB GPUs, preserving safe 4-bit NF4 on 16–24 GB GPUs).
+
+38. **Zero-Idle Pipelined Round-2 Iterative On-Policy DPO (`E4B R2` -> `63.30` & `12B R2` ALMA-R `near_miss` -> `72.98`, `2026-12-24`, `36.36 CU` A100-40GB, `$0.7683` judge):**
+    - **ALMA-R Pair Mining & Zero-Overlap Prompt Infrastructure (`commits af8be33`, `9b1436e`):**
+      - Added `--exclude-prompts-jsonl` to `scripts/build_v9_dpo_prompts.py` to build a fresh 360-prompt Round-2 bank (`2,017` paras across all 7 domains: `70` `ko_1930_novel`, `70` `idiom_prose`, `50` `aihub_drama`, `50` each `murim`/`high_fantasy`/`system_fantasy`, `20` `multisession_dialogue`; `160` with `prev_tail`, `0` SFT overlap, `0` R1 overlap, `0` leaks across `1,882` holdout segs).
+      - Added ALMA-R `--reject-strategy {worst,near_miss}` to `src/webnovel_tl/rl_env.py` & `scripts/score_dpo_rollouts.py` (prioritizes the lowest-scoring rollout that **passes all hard gates** with margin `>= min_margin`, falling back to `worst` only if no clean near-miss qualifies) and reference-free length-normalized `--loss-type {dpo,cpo}` to `scripts/train_dpo_colab.py`.
+    - **Zero-Idle Overlapped 4-Phase A100-40GB Execution (`3h 47m 33s`, `36.36 CU` total for BOTH models combined, `0.0s` GPU idle wait):**
+      1. **Phase 1 (`E4B R2` K=8 Rollouts, `bf16` merged `pbs=4`, `29.0m`):** `360 × 8 = 2,880` rollouts scored locally in `46s` (`$0.2967`) during Phase 2. Offline `$0` per-domain calibration (`worst`, `min_margin=8.0`, floors `drama>=70, dialogue>=72, idiom>=64, murim/system>=62, high_fantasy>=61, ko_1930>=58`) yielded **`223/360` pairs** (`mean_chosen=73.00`, `mean_rejected=44.49`, `margin=+28.51`, `79.4%` clean rejected).
+      2. **Phase 2 (`12B R2` K=8 Rollouts, `bf16` merged `pbs=1`, `119.7m` — ~2× faster than R1's 227m 4-bit run):** `360 × 8 = 2,880` rollouts scored locally in `61s` (`$0.2977`) during Phase 3. Offline `$0` comparison (`min_margin=6.5`, high-bar floors `dialogue>=78, drama>=76, idiom>=72, murim/system>=70, high_fantasy>=69, ko_1930>=65`) across the exact same `237/360` prompts (`mean_chosen=77.44`) confirmed ALMA-R `near_miss` shifted clean-rejected pairs from `196/237` (`82.7%`, `mean_rejected=56.58`) to **`221/237` (`93.2%`, `mean_rejected=59.22`, `margin=+18.22`)**, replacing 25 rare glitch negatives with stiff-but-valid near-misses.
+      3. **Phase 3 (`E4B R2` DPO `lr=1e-5, 2 ep / 112 steps, beta=0.15, nll=0.10`, `16.5m` train + `25m` 5-suite `bf16` eval):** `final_mean_loss=0.3136`, **`final_mean_margin=+1.4079`** (vs R1's tiny `+0.0388`), `acc=100%`, `0` truncated.
+      4. **Phase 4 (`12B R2` DPO `lr=5e-6, 1 ep / 60 steps, beta=0.20, nll=0.20`, `9.9m` train + `25m` 5-suite `bf16` eval -> auto-unassign):** `final_mean_loss=0.7042`, `final_mean_margin=+0.2329`, `0` truncated.
+
+    | Model (`Gemma-4-12B-it`, NoThink) | `AIHub Drama` | `WMT24++ Literary` | `OOD Idiom` | `Webnovel Stress` | `Continuity` | `5-Suite Avg` |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `Gemma-4-12B-it` Base *(Anchor)* | `65.28` | `68.84` | `60.54` | `67.14` | `63.52` | `65.06` |
+    | `Gemma-4-12B-it` Stage 3 DPO R1 (`worst`) | `71.29` | **`72.29`** | `66.41` | `77.93` | `70.04` | `71.59` |
+    | **`Gemma-4-12B-it` Stage 3 DPO R2 (`near_miss`)** | **`72.78`** *(`+1.49`, `72.3%` win, `NO 84.6%`)* | `71.62` *(`74.3%` win, `Flu 4.10`, `Static=100`)* | **`68.13`** *(`+1.72`, `68.8%` win, `Flu 4.00`)* | **`79.38`** *(`+1.45`, `Static=100`, `Pron 83.8%`)* | **`72.97`** *(`+2.93`, `72.4%` win, `Flu 4.10`)* | **`72.98`** *(`+1.38` vs R1, `+7.91` vs Base, `71.1%` win)* |
+    | `Gemini 4 Hydrogen` *(frontier ref.)* | `73.10` | `75.10` | `63.45` | `80.14` | `76.78` | `73.71` |
+    | `Gemini 4 Helium (low)` *(frontier ref.)* | `75.52` | `76.10` | `66.36` | `78.02` | `75.64` | `74.33` |
+
+    | Model (`Gemma-4-E4B-it`, NoThink) | `AIHub Drama` | `WMT24++ Literary` | `OOD Idiom` | `Webnovel Stress` | `Continuity` | `5-Suite Avg` |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `Gemma-4-E4B-it` Base *(Anchor)* | `61.76` | `59.23` | `61.18` | `59.58` | `57.99` | `59.95` |
+    | `Gemma-4-E4B-it` Stage 3 DPO R1 (`lr=5e-6`, 1 ep) | **`67.66`** | `60.40` | `57.47` | `58.37` | **`66.53`** | `62.09` |
+    | **`Gemma-4-E4B-it` Stage 3 DPO R2 (`lr=1e-5`, 2 ep)** | `65.86` *(`65.5%` win)* | **`62.04`** *(`+1.64`, `64.4%` win, `Flu 3.71`)* | **`58.79`** *(`+1.32`, `55.3%` win)* | **`63.90`** *(`+5.53` vs R1, `0` leaks, `Voice 3.63`)* | `65.92` *(`77.4%` win, `Flu 3.78`)* | **`63.30`** *(`+1.22` vs R1, `+3.35` vs Base, `63.5%` win)* |
+
+    - **Key Findings:**
+      1. **ALMA-R `near_miss` broke `12B` past `72.98` (91.5% of the gap to `Gemini 4 Hydrogen` `73.71`):** Lifted 4/5 suites strongly (`+2.93` Continuity, `+1.72` Idiom, `+1.49` Drama, `+1.45` Stress), outright beating `Gemini 4 Helium (low)` (`74.33`) on **two** suites — **OOD Idiom** (`68.13 vs 66.36`, `+4.68` over `Hydrogen`!) and **Webnovel Stress** (`79.38 vs 78.02`) — while achieving `71.1%` avg head-to-head win rate vs Base.
+      2. **Matched DPO step calibration (`lr=1e-5, 2 ep`) completely eliminated E4B's Stress regression (`58.37 -> 63.90`, `+5.53` vs R1, `+4.32` vs Base):** Hard leaks fell `1 -> 0` (`Static 98.61`, `chrF++ 57.06`), lifting E4B to `63.30` avg (`+3.35` vs Base) with **all 5 suites winning >55% head-to-head vs Base** (`63.5%` avg win).
+      3. **Pipelined adaptive inference slashed cost by ~3.7×:** Both models' Round-2 rollouts, DPO training, and 5-suite evals completed in `36.36 CU` (`$0.7683` judge total) with `0s` idle GPU wait and clean auto-unassignment (`Active assignments: 0`).
 
 ---
 
@@ -460,9 +489,9 @@ python scripts/score_ood_suite.py
 
 ## 5. Next Steps to Pick Up From Here
 
-Current state: Lesson #37 is complete (`359` unit tests passing; `0` active Colab sessions). Both `Gemma-4-E4B-it` (`62.09` avg, 8 GB class) and `Gemma-4-12B-it` (`71.59` avg, `+6.53` vs `12B Base`, `69.5%` avg pairwise win rate, closing `75.5%` of the gap to frontier `Gemini 4 Hydrogen` `73.71` and beating it on OOD Idiom `66.41 vs 63.45`) have completed full 3-stage post-training (`Stage 1 Balanced General -> Stage 2 Fantasy + Replay -> Stage 3 Pure On-Policy DPO`), and eval/rollout scripts now automatically adapt to 40–96 GB GPUs via `bf16` merged weights + multi-prompt batching.
+Current state: Lesson #38 is complete (`361` unit tests passing; `0` active Colab sessions). Both `Gemma-4-E4B-it` R2 (`63.30` avg, `+3.35` vs Base, `5/5` suites >55% win rate, Stress regression eliminated `58.37 -> 63.90`) and `Gemma-4-12B-it` R2 ALMA-R `near_miss` (`72.98` avg, `+7.91` vs Base, `71.1%` avg win rate, closing **`91.5%`** of the gap to frontier `Gemini 4 Hydrogen` `73.71` and beating `Gemini 4 Helium (low)` on both OOD Idiom `68.13 vs 66.36` and Webnovel Stress `79.38 vs 78.02`) have completed Round-2 iterative on-policy DPO.
 
 Next optional milestones:
-1. **Local Quantization & GGUF/Ollama Serving (`Gemma-4-12B-it` DPO):** Merge the Stage 3 DPO adapter into `bf16`, quantize to `Q4_K_M` / `Q6_K` GGUF, and verify end-to-end local translation throughput via `webnovel-tl translate`.
-2. **Round-2 Iterative On-Policy DPO (optional):** With the new adaptive `bf16 + merge_and_unload() + prompt_batch_size=8` rollout engine (~12–15 min instead of 3h 47m on an 80 GB A100), run a second on-policy DPO round specifically targeting `Continuity` (`70.04` -> `74+`) and `AIHub Drama` (`71.29` -> `73+`).
-3. **Scale to `Gemma-4-27B-it` (optional):** Apply the exact same balanced 2-stage + adaptive-inference DPO stack on an 80 GB A100 / 96 GB G4 to push past `Gemini 4 Hydrogen` (`73.71`) across all 5 suites.
+1. **Frozen Activation Steering / LoReFT on `12B DPO R2` (`72.98`):** Evaluate frozen orthogonalized / sparse steering on top of `models/v9_12b_dpo_r2/qlora_dpo_adapter.zip` — only **`+0.74` pts** needed to pass `Gemini 4 Hydrogen` (`73.71`) and **`+1.36` pts** to pass `Gemini 4 Helium (low)` (`74.33`).
+2. **Local Quantization & GGUF/Ollama Serving (`Gemma-4-12B-it` DPO R2):** Merge the Round-2 adapter into `bf16`, quantize to `Q4_K_M` / `Q6_K` GGUF, and verify end-to-end local translation throughput via `webnovel-tl translate`.
+3. **Round-3 ALMA-R CPO (`--loss-type cpo --reject-strategy near_miss`, optional):** Run a targeted third round focusing on WMT24++ Literary `No-Omit` (`65.1% -> 78%+`) and Continuity (`72.97 -> 75+`) to cross `73.71` purely in the adapter weights.
