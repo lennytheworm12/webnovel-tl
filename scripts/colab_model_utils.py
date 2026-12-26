@@ -134,6 +134,32 @@ def _resolve_pad_token_id(tokenizer: Any, model: Any = None) -> int:
     return 0
 
 
+def _has_special_token(tokenizer: Any, token: str) -> bool:
+    """Return True when tokenizer maps `token` to a valid non-UNK vocabulary ID."""
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if not callable(convert):
+        return False
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    raw_id = convert(token)
+    return (
+        isinstance(raw_id, int)
+        and not isinstance(raw_id, bool)
+        and raw_id >= 0
+        and (unk_id is None or raw_id != unk_id)
+    )
+
+
+def _detect_thinking_style(tokenizer: Any) -> str:
+    """Detect native thinking delimiter format ('gemma_channel' vs 'xml_think')."""
+    if getattr(tokenizer, "eoc_token", None) == "<channel|>":
+        return "gemma_channel"
+    if _has_special_token(tokenizer, "<|channel>") and _has_special_token(
+        tokenizer, "<channel|>"
+    ):
+        return "gemma_channel"
+    return "xml_think"
+
+
 def _resolve_think_end_token_id(tokenizer: Any) -> int | None:
     """Resolve thinking-end token ID: checks '</think>' first, then falls back to '<channel|>'."""
     convert = getattr(tokenizer, "convert_tokens_to_ids", None)
@@ -150,6 +176,142 @@ def _resolve_think_end_token_id(tokenizer: Any) -> int | None:
         ):
             return raw_id
     return None
+
+
+def _build_thinking_close_ids(tokenizer: Any, think_end_id: int | None) -> list[int]:
+    """Build forced thinking-close token IDs matching the tokenizer's native format."""
+    if think_end_id is None:
+        return list(tokenizer.encode("\n</think>\n\n", add_special_tokens=False))
+    if _detect_thinking_style(tokenizer) == "gemma_channel":
+        return list(tokenizer.encode("\n", add_special_tokens=False)) + [think_end_id]
+    return [think_end_id] + list(tokenizer.encode("\n\n", add_special_tokens=False))
+
+
+def _apply_chat_template(
+    tokenizer: Any,
+    messages: Sequence[dict[str, Any]],
+    *,
+    add_generation_prompt: bool,
+    enable_thinking: bool = False,
+) -> str:
+    """Apply tokenizer chat template with fallback when `enable_thinking` is unsupported."""
+    try:
+        return tokenizer.apply_chat_template(
+            list(messages),
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+        )
+    except TypeError:
+        return tokenizer.apply_chat_template(
+            list(messages),
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+        )
+
+
+def _extract_template_turn_suffix(
+    full_text: str,
+    answer_text: str,
+    fallback_eos: str | None,
+) -> str:
+    """Extract the chat template's native assistant turn terminator (e.g. '<turn|>', '<|im_end|>')."""
+    idx = full_text.rfind(answer_text)
+    if idx != -1:
+        suffix = full_text[idx + len(answer_text) :].rstrip("\r\n")
+        if suffix:
+            return suffix
+    return fallback_eos or ""
+
+
+def _build_chat_prompt_and_full(
+    tokenizer: Any,
+    prompt_msgs: Sequence[dict[str, Any]],
+    answer_text: str,
+    *,
+    reasoning: str = "",
+    enable_thinking: bool = False,
+) -> tuple[str, str, str]:
+    """Build model-native (prompt_text, full_text, think_prefix_text) for SFT & DPO.
+
+    Supports both Gemma 4 channel-based thinking (`<|think|>` + `<|channel>thought\\n...\\n<channel|>`)
+    and Qwen3 XML `<think>...</think>` formatting, while preserving the chat template's real
+    turn-closing token (such as Gemma 4 `<turn|>`) whenever `add_generation_prompt=True` appends
+    an empty thought stub (e.g. Gemma 4 / Qwen3 non-thinking mode).
+    """
+    from webnovel_tl.dataset import format_thinking_assistant_target
+
+    style = _detect_thinking_style(tokenizer)
+    prompt_text = _apply_chat_template(
+        tokenizer,
+        prompt_msgs,
+        add_generation_prompt=True,
+        enable_thinking=enable_thinking,
+    )
+    cleaned_reason = reasoning.strip()
+
+    if enable_thinking and cleaned_reason:
+        if style == "gemma_channel":
+            full_msgs = [
+                *prompt_msgs,
+                {"role": "assistant", "reasoning": cleaned_reason, "content": answer_text},
+            ]
+            full_text = _apply_chat_template(
+                tokenizer,
+                full_msgs,
+                add_generation_prompt=False,
+                enable_thinking=True,
+            )
+            open_tag = "" if prompt_text.endswith("<|channel>thought\n") else "<|channel>thought\n"
+            think_prefix = f"{prompt_text}{open_tag}{cleaned_reason}\n<channel|>"
+            if not full_text.startswith(think_prefix):
+                turn_suffix = _extract_template_turn_suffix(
+                    full_text, answer_text, getattr(tokenizer, "eos_token", None)
+                )
+                full_text = f"{think_prefix}{answer_text}{turn_suffix}"
+            return prompt_text, full_text, think_prefix
+
+        target_text = format_thinking_assistant_target(
+            cleaned_reason, answer_text, style="xml_think"
+        )
+        full_msgs = [*prompt_msgs, {"role": "assistant", "content": target_text}]
+        full_text = _apply_chat_template(
+            tokenizer,
+            full_msgs,
+            add_generation_prompt=False,
+            enable_thinking=True,
+        )
+        if prompt_text.endswith("<think>\n") and target_text.startswith("<think>\n"):
+            dup_prefix = prompt_text + "<think>\n"
+            if full_text.startswith(dup_prefix):
+                full_text = prompt_text + full_text[len(dup_prefix) :]
+        open_tag = "" if prompt_text.endswith("<think>\n") else "<think>\n"
+        think_prefix = f"{prompt_text}{open_tag}{cleaned_reason}\n</think>\n\n"
+        if not full_text.startswith(prompt_text):
+            turn_suffix = _extract_template_turn_suffix(
+                full_text, answer_text, getattr(tokenizer, "eos_token", None)
+            )
+            target_suffix = (
+                target_text[len("<think>\n") :]
+                if prompt_text.endswith("<think>\n") and target_text.startswith("<think>\n")
+                else target_text
+            )
+            full_text = prompt_text + target_suffix + turn_suffix
+        return prompt_text, full_text, think_prefix
+
+    full_msgs = [*prompt_msgs, {"role": "assistant", "content": answer_text}]
+    full_text = _apply_chat_template(
+        tokenizer,
+        full_msgs,
+        add_generation_prompt=False,
+        enable_thinking=enable_thinking,
+    )
+    if not full_text.startswith(prompt_text):
+        turn_suffix = _extract_template_turn_suffix(
+            full_text, answer_text, getattr(tokenizer, "eos_token", None)
+        )
+        full_text = prompt_text + answer_text + turn_suffix
+    return prompt_text, full_text, prompt_text
 
 
 def _should_add_special_tokens(prompt_text: str, bos_token: str | None) -> bool:

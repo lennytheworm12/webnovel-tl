@@ -23,7 +23,14 @@ from build_dpo_prompts import deserialize_chunk_context  # noqa: E402
 from run_gemini_bench import load_api_key  # noqa: E402
 from webnovel_tl import PreferencePair, dump_dpo_jsonl, score_rollout, select_dpo_pair  # noqa: E402
 from webnovel_tl.judge import DEFAULT_DECISION_MODEL, DecisionBackend, GeminiDecisionBackend  # noqa: E402
-from webnovel_tl.rl_env import HardGateResult, RewardBreakdown, format_numbered_chunk  # noqa: E402
+from webnovel_tl.rl_env import (  # noqa: E402
+    ChunkContext,
+    HardGateResult,
+    RewardBreakdown,
+    build_nested_domain_balanced_order,
+    format_numbered_chunk,
+    select_multi_dpo_pairs,
+)
 from webnovel_tl.translate import build_translation_messages, parse_numbered_translation  # noqa: E402
 
 VALID_RUBRIC_MODES = frozenset({"continuity", "standard", "general_prose"})
@@ -176,6 +183,109 @@ def save_rollout_score_cache(
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
+def _match_direct_frontier_candidate(
+    ctx: ChunkContext,
+    frontier_record: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Validate a direct-mode teacher record matches (case_id, chunk_index, context) verbatim.
+
+    Returns ``(rollout_dict | None, status)`` where ``status`` is one of
+    ``'matched'``, ``'missing'``, ``'context_mismatch'``, or ``'misaligned'``.
+    """
+    if frontier_record is None:
+        return None, "missing"
+
+    if "source_paragraphs" in frontier_record:
+        f_src = tuple(str(p) for p in (frontier_record.get("source_paragraphs") or ()))
+        if f_src != ctx.source_paragraphs:
+            return None, "context_mismatch"
+    if "prev_tail" in frontier_record:
+        f_tail = tuple(str(p) for p in (frontier_record.get("prev_tail") or ()))
+        if f_tail != ctx.prev_tail:
+            return None, "context_mismatch"
+    if "genre" in frontier_record and str(frontier_record.get("genre") or "") != ctx.genre:
+        return None, "context_mismatch"
+    if "glossary" in frontier_record:
+        f_gloss = tuple(
+            (str(g.get("source", "")), str(g.get("target", "")))
+            for g in (frontier_record.get("glossary") or ())
+            if isinstance(g, Mapping)
+        )
+        c_gloss = tuple((g.source, g.target) for g in ctx.glossary)
+        if f_gloss != c_gloss:
+            return None, "context_mismatch"
+
+    expected_n = len(ctx.source_paragraphs)
+    raw_paras = frontier_record.get("translations")
+    if raw_paras is None:
+        raw_paras = frontier_record.get("parsed_paragraphs")
+    if raw_paras is not None:
+        paras = [str(p).strip() for p in raw_paras]
+        if len(paras) != expected_n or any(not p for p in paras):
+            return None, "misaligned"
+        raw_answer = format_numbered_chunk(paras)
+    else:
+        raw_answer = str(frontier_record.get("raw_answer", "")).strip()
+        if not raw_answer:
+            return None, "misaligned"
+        parsed, warnings = parse_numbered_translation(raw_answer, expected_n)
+        if warnings or len(parsed) != expected_n or any(not p.strip() for p in parsed):
+            return None, "misaligned"
+
+    return (
+        {
+            "raw_answer": raw_answer,
+            "reasoning": "",
+            "think_tokens": None,
+            "forced_close": False,
+            "source": str(frontier_record.get("source") or "teacher"),
+        },
+        "matched",
+    )
+
+
+def _expand_frontier_records(path: Path) -> dict[tuple[str, int], dict[str, Any]]:
+    """Load flat chunk-level OR scene-level (agy_neon_translations.jsonl) frontier records."""
+    by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip():
+            continue
+        obj = json.loads(line)
+        if "chunks" in obj and isinstance(obj["chunks"], list) and "case_id" not in obj:
+            scene_id = str(obj["scene_id"])
+            genre = str(obj.get("genre") or "")
+            source_label = str(obj.get("teacher_model") or "teacher")
+            for ch in obj["chunks"]:
+                c_idx = int(ch["chunk_index"])
+                by_key[(scene_id, c_idx)] = {
+                    "case_id": scene_id,
+                    "chunk_index": c_idx,
+                    "genre": genre,
+                    "source_paragraphs": list(ch.get("source_paragraphs") or ()),
+                    "prev_tail": list(ch.get("prev_tail") or ()),
+                    "translations": list(ch.get("translations") or ()),
+                    "source": source_label,
+                }
+        else:
+            by_key[(str(obj["case_id"]), int(obj["chunk_index"]))] = obj
+    return by_key
+
+
+def _parse_nested_sizes(raw: str) -> tuple[int, ...]:
+    if not raw or not raw.strip():
+        return ()
+    sizes: set[int] = set()
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        val = int(tok)
+        if val <= 0:
+            raise ValueError(f"--emit-nested-sizes entries must be > 0, got {val}")
+        sizes.add(val)
+    return tuple(sorted(sizes))
+
+
 def _all_rollouts_cached(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -212,19 +322,37 @@ def score_prompt_rollouts(
     concise_thinking_hint: bool,
     min_margin: float = 5.0,
     min_chosen_reward: float = 0.0,
+    min_chosen_completeness: float = 0.0,
     rubric_mode: str = "continuity",
     reject_strategy: str = "worst",
+    max_pairs_per_prompt: int = 1,
+    frontier_record: Mapping[str, Any] | None = None,
+    has_frontier_pool: bool = False,
     max_preferred_think_tokens: int = 450,
     score_cache: Mapping[RolloutCacheKey, Mapping[str, Any]] | None = None,
     cache_out: dict[RolloutCacheKey, dict[str, Any]] | None = None,
 ) -> tuple[PreferencePair | None, dict[str, Any]]:
-    """Score all K rollouts for one prompt record and return (PreferencePair | None, stats)."""
+    """Score all K rollouts (+ optional blind direct-mode teacher) and return primary pair + stats.
+
+    When ``max_pairs_per_prompt > 1``, all selected pairs are returned in ``stats['pairs']``
+    while the first pair is still returned as the first tuple element for backward compatibility.
+    """
     if rubric_mode not in VALID_RUBRIC_MODES:
         raise ValueError(
             f"rubric_mode must be one of {sorted(VALID_RUBRIC_MODES)}, got {rubric_mode!r}"
         )
+    if max_pairs_per_prompt < 1:
+        raise ValueError(f"max_pairs_per_prompt must be >= 1, got {max_pairs_per_prompt}")
     ctx, domain = deserialize_chunk_context(record)
-    rollouts: Sequence[Mapping[str, Any]] = record.get("rollouts", ())
+    raw_student_rollouts: Sequence[Mapping[str, Any]] = record.get("rollouts", ())
+    rollouts: list[dict[str, Any]] = [
+        {**dict(r), "source": str(r.get("source") or "student")} for r in raw_student_rollouts
+    ]
+    teacher_status = "none"
+    if has_frontier_pool or frontier_record is not None:
+        teacher_cand, teacher_status = _match_direct_frontier_candidate(ctx, frontier_record)
+        if teacher_cand is not None:
+            rollouts.append(teacher_cand)
     expected_n = len(ctx.source_paragraphs)
     cache_hits = 0
     cache_misses = 0
@@ -300,39 +428,76 @@ def score_prompt_rollouts(
     scored_candidates = [(paras, bd) for paras, bd, _r in scored_triples]
     reasonings = [r for _p, _b, r in scored_triples]
 
-    pair = select_dpo_pair(
-        ctx,
-        scored_candidates,
-        min_reward_margin=min_margin,
-        candidate_reasonings=reasonings if thinking_mode else None,
-        thinking_mode=thinking_mode,
-        concise_thinking_hint=concise_thinking_hint,
-        reject_strategy=reject_strategy,
-    )
+    if max_pairs_per_prompt > 1:
+        emitted_pairs = select_multi_dpo_pairs(
+            ctx,
+            scored_candidates,
+            max_pairs=max_pairs_per_prompt,
+            min_reward_margin=min_margin,
+            min_chosen_completeness=min_chosen_completeness,
+            candidate_reasonings=reasonings if thinking_mode else None,
+            thinking_mode=thinking_mode,
+            concise_thinking_hint=concise_thinking_hint,
+            reject_strategy=reject_strategy,
+        )
+    else:
+        single = select_dpo_pair(
+            ctx,
+            scored_candidates,
+            min_reward_margin=min_margin,
+            min_chosen_completeness=min_chosen_completeness,
+            candidate_reasonings=reasonings if thinking_mode else None,
+            thinking_mode=thinking_mode,
+            concise_thinking_hint=concise_thinking_hint,
+            reject_strategy=reject_strategy,
+        )
+        emitted_pairs = [single] if single is not None else []
+
     dropped_low_chosen = False
-    if pair is not None and min_chosen_reward > 0.0 and pair.chosen_reward < min_chosen_reward:
-        pair = None
+    if emitted_pairs and min_chosen_reward > 0.0 and emitted_pairs[0].chosen_reward < min_chosen_reward:
+        emitted_pairs = []
         dropped_low_chosen = True
+
+    pair = emitted_pairs[0] if emitted_pairs else None
+
+    # Map formatted translation text -> (rollout metadata) so source attribution is exact even on ties.
+    text_to_meta: dict[str, Mapping[str, Any]] = {}
+    for (paras, bd, _r), raw_r in zip(scored_triples, rollouts):
+        ft = format_numbered_chunk(paras)
+        prev_meta = text_to_meta.get(ft)
+        if prev_meta is None or bd.total_reward > float(prev_meta["_reward"]):
+            text_to_meta[ft] = {**raw_r, "_reward": bd.total_reward}
 
     chosen_tok: int | None = None
     rejected_tok: int | None = None
     chosen_forced = False
     rejected_forced = False
+    chosen_source: str | None = None
+    rejected_source: str | None = None
+    pair_sources: list[tuple[str | None, str | None]] = []
+    for p in emitted_pairs:
+        c_meta = text_to_meta.get(p.chosen, {})
+        r_meta = text_to_meta.get(p.rejected, {})
+        c_src = str(c_meta["source"]) if c_meta.get("source") is not None else None
+        r_src = str(r_meta["source"]) if r_meta.get("source") is not None else None
+        pair_sources.append((c_src, r_src))
     if pair is not None:
-        rewards = [bd.total_reward for _p, bd, _r in scored_triples]
-        for (_p, bd, _r), raw_r in zip(scored_triples, rollouts):
-            if bd.total_reward == pair.chosen_reward and chosen_tok is None:
-                chosen_tok = raw_r.get("think_tokens")
-                chosen_forced = bool(raw_r.get("forced_close", False))
-            if bd.total_reward == pair.rejected_reward and rejected_tok is None:
-                rejected_tok = raw_r.get("think_tokens")
-                rejected_forced = bool(raw_r.get("forced_close", False))
-        assert rewards
+        c_meta = text_to_meta.get(pair.chosen, {})
+        r_meta = text_to_meta.get(pair.rejected, {})
+        chosen_tok = c_meta.get("think_tokens")
+        chosen_forced = bool(c_meta.get("forced_close", False))
+        chosen_source = pair_sources[0][0]
+        rejected_tok = r_meta.get("think_tokens")
+        rejected_forced = bool(r_meta.get("forced_close", False))
+        rejected_source = pair_sources[0][1]
 
     stats = {
         "domain": domain,
         "rubric_mode": rubric_mode,
-        "kept": pair is not None,
+        "kept": bool(emitted_pairs),
+        "pairs": emitted_pairs,
+        "pair_sources": pair_sources,
+        "teacher_status": teacher_status,
         "dropped_low_chosen": dropped_low_chosen,
         "all_failed_gates": not any(bd.hard_gates.passed for _p, bd, _r in scored_triples),
         "blocked_rollouts": blocked_rollouts,
@@ -342,6 +507,8 @@ def score_prompt_rollouts(
         "rejected_tok": rejected_tok,
         "chosen_forced": chosen_forced,
         "rejected_forced": rejected_forced,
+        "chosen_source": chosen_source,
+        "rejected_source": rejected_source,
     }
     return pair, stats
 
@@ -484,11 +651,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-margin", type=float, default=5.0)
     parser.add_argument("--min-chosen-reward", type=float, default=0.0)
     parser.add_argument(
+        "--min-chosen-completeness",
+        type=float,
+        default=0.0,
+        help="Optional semantic fidelity/completeness floor (1-5) required on the chosen rollout.",
+    )
+    parser.add_argument(
         "--reject-strategy",
         choices=["worst", "near_miss"],
         default="worst",
         help="Negative rollout selection: 'worst' (min overall) or 'near_miss' (ALMA-R clean near-miss first).",
     )
+    parser.add_argument(
+        "--max-pairs-per-prompt",
+        type=int,
+        default=1,
+        help="Max diverse pairs per prompt (1 = select_dpo_pair; >1 = select_multi_dpo_pairs with reciprocal weights).",
+    )
+    parser.add_argument(
+        "--emit-nested-sizes",
+        default="",
+        help="Optional comma-separated counts (e.g. '250,500,1000') to write nested, domain-balanced subset JSONLs.",
+    )
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--domain-rubric",
         action="append",
@@ -533,15 +718,13 @@ def main(argv: list[str] | None = None) -> int:
 
     frontier_by_key: dict[tuple[str, int], dict[str, Any]] | None = None
     if args.frontier_jsonl:
-        frontier_by_key = {}
-        for line in Path(args.frontier_jsonl).read_text(encoding="utf-8-sig").splitlines():
-            if not line.strip():
-                continue
-            obj = json.loads(line)
-            frontier_by_key[(str(obj["case_id"]), int(obj["chunk_index"]))] = obj
+        frontier_by_key = _expand_frontier_records(Path(args.frontier_jsonl))
 
+    nested_sizes = _parse_nested_sizes(args.emit_nested_sizes)
+    use_mixed_thinking = frontier_by_key is not None and thinking_on
     all_cached = (
-        frontier_by_key is None
+        not use_mixed_thinking
+        and frontier_by_key is None
         and scores_path is not None
         and _all_rollouts_cached(records, domain_rubrics=domain_rubrics, score_cache=score_cache)
     )
@@ -558,11 +741,11 @@ def main(argv: list[str] | None = None) -> int:
         item: tuple[int, Mapping[str, Any]],
     ) -> tuple[int, list[PreferencePair], dict[str, Any], dict[RolloutCacheKey, dict[str, Any]]]:
         idx, rec = item
-        if frontier_by_key is not None:
-            key = (str(rec["case_id"]), int(rec["chunk_index"]))
+        key = (str(rec["case_id"]), int(rec["chunk_index"]))
+        if use_mixed_thinking:
             emitted, st = score_prompt_rollouts_mixed(
                 rec,
-                frontier_record=frontier_by_key.get(key),
+                frontier_record=frontier_by_key.get(key) if frontier_by_key else None,
                 judge_backend=judge_backend,
                 thinking_mode=thinking_on,
                 concise_thinking_hint=concise_hint,
@@ -577,20 +760,24 @@ def main(argv: list[str] | None = None) -> int:
         rubric_mode = domain_rubrics.get(domain, "continuity")
         min_chosen = domain_min_chosen.get(domain, args.min_chosen_reward)
         local_cache: dict[RolloutCacheKey, dict[str, Any]] = {}
-        pair, st = score_prompt_rollouts(
+        _primary, st = score_prompt_rollouts(
             rec,
             judge_backend=judge_backend,
             thinking_mode=thinking_on,
             concise_thinking_hint=concise_hint,
             min_margin=args.min_margin,
             min_chosen_reward=min_chosen,
+            min_chosen_completeness=args.min_chosen_completeness,
             rubric_mode=rubric_mode,
             reject_strategy=args.reject_strategy,
+            max_pairs_per_prompt=args.max_pairs_per_prompt,
+            frontier_record=frontier_by_key.get(key) if frontier_by_key is not None else None,
+            has_frontier_pool=frontier_by_key is not None,
             max_preferred_think_tokens=args.max_preferred_think_tokens,
             score_cache=score_cache if scores_path is not None else None,
             cache_out=local_cache if scores_path is not None else None,
         )
-        return idx, ([pair] if pair is not None else []), st, local_cache
+        return idx, list(st.get("pairs") or ()), st, local_cache
 
     with ThreadPoolExecutor(max_workers=max(1, args.max_workers)) as pool:
         results = list(pool.map(_run_record, enumerate(records)))
@@ -604,13 +791,16 @@ def main(argv: list[str] | None = None) -> int:
             save_rollout_score_cache(scores_path, merged_cache)
 
     pairs: list[PreferencePair] = []
-    domain_kept: Counter[str] = Counter()
+    pair_domains: list[str] = []
+    domain_kept_prompts: Counter[str] = Counter()
+    domain_kept_pairs: Counter[str] = Counter()
     domain_total: Counter[str] = Counter()
     domain_low_chosen: Counter[str] = Counter()
     domain_chosen_rewards: dict[str, list[float]] = {}
     domain_margins: dict[str, list[float]] = {}
     domain_rubric_used: dict[str, str] = {}
     violation_counts: Counter[str] = Counter()
+    teacher_status_counts: Counter[str] = Counter()
     all_failed_gates = 0
     dropped_low_chosen = 0
     blocked_rollouts = 0
@@ -620,12 +810,16 @@ def main(argv: list[str] | None = None) -> int:
     rejected_toks: list[int] = []
     chosen_forced = 0
     rejected_forced = 0
+    chosen_source_counts: Counter[str] = Counter()
+    rejected_source_counts: Counter[str] = Counter()
 
     for _idx, emitted, st, _local_cache in results:
         domain = str(st["domain"] or "unknown")
         domain_total[domain] += 1
         if "rubric_mode" in st:
             domain_rubric_used[domain] = str(st["rubric_mode"])
+        if st.get("teacher_status") and st["teacher_status"] != "none":
+            teacher_status_counts[str(st["teacher_status"])] += 1
         if st.get("all_failed_gates"):
             all_failed_gates += 1
         if st.get("dropped_low_chosen"):
@@ -636,13 +830,15 @@ def main(argv: list[str] | None = None) -> int:
         total_cache_misses += int(st.get("cache_misses", 0))
         if not emitted:
             continue
+        domain_kept_prompts[domain] += 1
+        domain_kept_pairs[domain] += len(emitted)
         for pair in emitted:
             pairs.append(pair)
+            pair_domains.append(domain)
             domain_chosen_rewards.setdefault(domain, []).append(pair.chosen_reward)
             domain_margins.setdefault(domain, []).append(pair.chosen_reward - pair.rejected_reward)
             for v in pair.rejected_violations:
                 violation_counts[v] += 1
-        domain_kept[domain] += 1 if frontier_by_key is None else len(emitted)
         if st["chosen_tok"] is not None:
             chosen_toks.append(int(st["chosen_tok"]))
         if st["rejected_tok"] is not None:
@@ -651,10 +847,39 @@ def main(argv: list[str] | None = None) -> int:
             chosen_forced += 1
         if st["rejected_forced"]:
             rejected_forced += 1
+        pair_srcs = st.get("pair_sources")
+        if pair_srcs:
+            for c_src, r_src in pair_srcs:
+                if c_src:
+                    chosen_source_counts[str(c_src)] += 1
+                if r_src:
+                    rejected_source_counts[str(r_src)] += 1
+        else:
+            if st.get("chosen_source"):
+                chosen_source_counts[str(st["chosen_source"])] += 1
+            if st.get("rejected_source"):
+                rejected_source_counts[str(st["rejected_source"])] += 1
 
     out_path = Path(args.output_jsonl)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(dump_dpo_jsonl(pairs), encoding="utf-8")
+
+    nested_subsets_written: dict[str, dict[str, Any]] = {}
+    if nested_sizes and pairs:
+        nested_order = build_nested_domain_balanced_order(pair_domains, seed=args.seed)
+        for sz in nested_sizes:
+            if sz >= len(pairs):
+                continue
+            sel_indices = nested_order[:sz]
+            sub_pairs = [pairs[i] for i in sel_indices]
+            sub_domains = Counter(pair_domains[i] for i in sel_indices)
+            sub_path = out_path.with_name(f"{out_path.stem}_n{sz}{out_path.suffix}")
+            sub_path.write_text(dump_dpo_jsonl(sub_pairs), encoding="utf-8")
+            nested_subsets_written[str(sz)] = {
+                "path": str(sub_path),
+                "pairs": len(sub_pairs),
+                "by_domain": dict(sorted(sub_domains.items())),
+            }
 
     cross_pairs = [p for p in pairs if p.mask_think_loss]
     onpolicy_pairs = [p for p in pairs if not p.mask_think_loss]
@@ -664,7 +889,8 @@ def main(argv: list[str] | None = None) -> int:
         c_rews = domain_chosen_rewards.get(d, [])
         margs = domain_margins.get(d, [])
         by_domain_summary[d] = {
-            "kept": domain_kept[d],
+            "kept": domain_kept_pairs[d],
+            "kept_prompts": domain_kept_prompts[d],
             "total": domain_total[d],
             "dropped_low_chosen": domain_low_chosen[d],
             "rubric_mode": domain_rubric_used.get(d, "continuity"),
@@ -675,11 +901,18 @@ def main(argv: list[str] | None = None) -> int:
         "thinking_mode": args.thinking_mode,
         "concise_thinking": concise_hint,
         "reject_strategy": args.reject_strategy,
+        "max_pairs_per_prompt": args.max_pairs_per_prompt,
         "min_margin": args.min_margin,
         "min_chosen_reward": args.min_chosen_reward,
+        "min_chosen_completeness": args.min_chosen_completeness,
+        "teacher_status_counts": dict(teacher_status_counts),
+        "chosen_source_counts": dict(chosen_source_counts),
+        "rejected_source_counts": dict(rejected_source_counts),
+        "nested_subsets": nested_subsets_written,
         "domain_rubrics": domain_rubrics,
         "domain_min_chosen_rewards": domain_min_chosen,
         "total_prompts": len(records),
+        "prompts_kept": sum(domain_kept_prompts.values()),
         "pairs_kept": len(pairs),
         "clean_rejected_pairs": sum(1 for p in pairs if not p.rejected_violations),
         "keep_rate_pct": round(len(pairs) / len(records) * 100.0, 2) if records else 0.0,

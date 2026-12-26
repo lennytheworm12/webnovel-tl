@@ -1789,6 +1789,291 @@ def test_compute_dpo_loss_cpo_mode_and_validation() -> None:
         dpo_mod.compute_dpo_loss(pi_c.detach(), pi_r.detach(), loss_type="simpo")
 
 
+def test_select_dpo_pair_completeness_prerequisite_and_blind_source_selection() -> None:
+    from webnovel_tl.ir import SourceLang
+    from webnovel_tl.rl_env import ChunkContext, HardGateResult, RewardBreakdown, select_dpo_pair
+
+    ctx = ChunkContext(
+        case_id="fidelity_gate",
+        chunk_index=0,
+        source_paragraphs=("그는 웃었다. 하지만 눈은 웃고 있지 않았다.",),
+        prev_tail=(),
+        glossary=(),
+        prev_summary="",
+        source_lang=SourceLang.KO,
+        genre="literary",
+    )
+
+    def _bd(total: float, comp: float) -> RewardBreakdown:
+        return RewardBreakdown(
+            hard_gates=HardGateResult(passed=True, violations=(), penalty=0.0),
+            static_score=100.0,
+            continuity_score=4.0,
+            fluency_score=4.5,
+            voice_score=4.2,
+            completeness_score=comp,
+            rubric_score=total,
+            total_reward=total,
+            think_tokens=None,
+            forced_close=False,
+            think_penalty=0.0,
+        )
+
+    # Candidate A has higher overall reward (82.0) via high fluency, but low completeness (3.1);
+    # Candidate B is faithful (completeness=4.3, total=79.0); Candidate C is stiff (total=65.0).
+    candidates = [
+        (["He smiled warmly."], _bd(82.0, 3.1)),
+        (["He smiled, yet the smile never reached his eyes."], _bd(79.0, 4.3)),
+        (["He smiled. However, his eyes were not smiling."], _bd(65.0, 4.0)),
+    ]
+    # Without completeness gate, Candidate A wins despite dropping the second clause
+    p_ungated = select_dpo_pair(ctx, candidates, min_reward_margin=8.0, reject_strategy="near_miss")
+    assert p_ungated is not None and p_ungated.chosen_reward == 82.0
+
+    # With completeness prerequisite >= 3.8, Candidate A is disqualified from chosen -> B wins cleanly!
+    p_gated = select_dpo_pair(
+        ctx,
+        candidates,
+        min_reward_margin=8.0,
+        min_chosen_completeness=3.8,
+        reject_strategy="near_miss",
+    )
+    assert p_gated is not None
+    assert p_gated.chosen_reward == 79.0
+    assert "never reached his eyes" in p_gated.chosen
+    assert p_gated.rejected_reward == 65.0
+
+    # Verify parse_pair_milestones handles R3 scaling curve milestones cleanly
+    dpo_mod = _load_script("train_dpo_colab.py")
+    assert dpo_mod.parse_pair_milestones("250, 500, 1000, 1500, 2000") == (250, 500, 1000, 1500, 2000)
+    assert dpo_mod.parse_pair_milestones("") == ()
+    with pytest.raises(ValueError, match="> 0"):
+        dpo_mod.parse_pair_milestones("250,0")
+
+
+def test_direct_frontier_blind_scoring_teacher_student_missing_mismatch_and_ties(tmp_path: Path) -> None:
+    from webnovel_tl.rl_env import load_dpo_jsonl
+
+    score_mod = _load_script("score_dpo_rollouts.py")
+
+    # Fake judge scores deterministically by translation cue words (completely blind to origin!)
+    class _CueJudge:
+        request_count = 0
+        total_input_tokens = 0
+
+        def decide(self, text: str, questions: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+            self.request_count += 1
+            if "GOLD_WIN" in text:
+                sc = 3.9
+            elif "MID_OK" in text:
+                sc = 2.5
+            elif "TIE_SAME" in text:
+                sc = 3.0
+            else:
+                sc = 1.5
+            return {qid: {"type": "score", "score": sc} for qid in questions}
+
+    def _rec(case_id: str, domain: str, ko: str, student_answers: list[str], prev_tail: list[str] | None = None) -> dict[str, Any]:
+        return {
+            "case_id": case_id,
+            "chunk_index": 0,
+            "domain": domain,
+            "genre": "fantasy",
+            "source_lang": "ko",
+            "source_paragraphs": [ko],
+            "prev_tail": prev_tail or [],
+            "prev_summary": "",
+            "glossary": [],
+            "rollouts": [
+                {"raw_answer": f"[1] {ans}", "reasoning": "", "think_tokens": None, "forced_close": False}
+                for ans in student_answers
+            ],
+        }
+
+    # 1. Teacher wins (student=LOW, teacher=GOLD_WIN)
+    # 2. Student wins (student=GOLD_WIN, teacher=MID_OK) -> student win preserved!
+    # 3. Missing teacher -> falls back to student vs student (GOLD_WIN vs LOW)
+    # 4. Context mismatch (prev_tail differs) -> teacher rejected, student vs student kept
+    # 5. Tie (both TIE_SAME -> margin 0 < 5) -> dropped cleanly
+    rollout_rows = [
+        _rec("s_teacher_wins", "idiom", "그는 웃었다.", ["LOW stiff line."]),
+        _rec("s_student_wins", "fantasy", "그녀는 달렸다.", ["GOLD_WIN vivid prose."]),
+        _rec("s_missing_teacher", "literary", "비가 내렸다.", ["GOLD_WIN rain fell.", "LOW rain came down."]),
+        _rec("s_ctx_mismatch", "drama", "문을 열었다.", ["MID_OK opened door.", "LOW door opened."], prev_tail=["Earlier line."]),
+        _rec("s_tie", "idiom", "바람이 불었다.", ["TIE_SAME wind blew."]),
+    ]
+    frontier_scenes = [
+        {
+            "scene_id": "s_teacher_wins",
+            "genre": "fantasy",
+            "teacher_model": "Gemini Neon",
+            "chunks": [{"chunk_index": 0, "source_paragraphs": ["그는 웃었다."], "prev_tail": [], "translations": ["GOLD_WIN natural smile."]}],
+        },
+        {
+            "scene_id": "s_student_wins",
+            "genre": "fantasy",
+            "teacher_model": "Gemini Neon",
+            "chunks": [{"chunk_index": 0, "source_paragraphs": ["그녀는 달렸다."], "prev_tail": [], "translations": ["MID_OK she ran."]}],
+        },
+        {
+            "scene_id": "s_ctx_mismatch",
+            "genre": "fantasy",
+            "teacher_model": "Gemini Neon",
+            "chunks": [{"chunk_index": 0, "source_paragraphs": ["문을 열었다."], "prev_tail": ["WRONG TAIL"], "translations": ["GOLD_WIN should be ignored."]}],
+        },
+        {
+            "scene_id": "s_tie",
+            "genre": "fantasy",
+            "teacher_model": "Gemini Neon",
+            "chunks": [{"chunk_index": 0, "source_paragraphs": ["바람이 불었다."], "prev_tail": [], "translations": ["TIE_SAME a breeze blew."]}],
+        },
+    ]
+
+    frontier_path = tmp_path / "frontier.jsonl"
+    frontier_path.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in frontier_scenes) + "\n", encoding="utf-8")
+    frontier_map = score_mod._expand_frontier_records(frontier_path)
+    judge = _CueJudge()
+
+    # Verify each case directly via score_prompt_rollouts
+    p1, st1 = score_mod.score_prompt_rollouts(
+        rollout_rows[0],
+        judge_backend=judge,
+        thinking_mode=False,
+        concise_thinking_hint=False,
+        min_margin=5.0,
+        reject_strategy="near_miss",
+        frontier_record=frontier_map.get(("s_teacher_wins", 0)),
+        has_frontier_pool=True,
+    )
+    assert p1 is not None
+    assert st1["teacher_status"] == "matched"
+    assert st1["chosen_source"] == "Gemini Neon"
+    assert st1["rejected_source"] == "student"
+
+    p2, st2 = score_mod.score_prompt_rollouts(
+        rollout_rows[1],
+        judge_backend=judge,
+        thinking_mode=False,
+        concise_thinking_hint=False,
+        min_margin=5.0,
+        reject_strategy="near_miss",
+        frontier_record=frontier_map.get(("s_student_wins", 0)),
+        has_frontier_pool=True,
+    )
+    assert p2 is not None
+    assert st2["teacher_status"] == "matched"
+    assert st2["chosen_source"] == "student"
+    assert st2["rejected_source"] == "Gemini Neon"
+
+    p3, st3 = score_mod.score_prompt_rollouts(
+        rollout_rows[2],
+        judge_backend=judge,
+        thinking_mode=False,
+        concise_thinking_hint=False,
+        min_margin=5.0,
+        reject_strategy="near_miss",
+        frontier_record=frontier_map.get(("s_missing_teacher", 0)),
+        has_frontier_pool=True,
+    )
+    assert p3 is not None
+    assert st3["teacher_status"] == "missing"
+    assert st3["chosen_source"] == "student"
+    assert st3["rejected_source"] == "student"
+
+    p4, st4 = score_mod.score_prompt_rollouts(
+        rollout_rows[3],
+        judge_backend=judge,
+        thinking_mode=False,
+        concise_thinking_hint=False,
+        min_margin=5.0,
+        reject_strategy="near_miss",
+        frontier_record=frontier_map.get(("s_ctx_mismatch", 0)),
+        has_frontier_pool=True,
+    )
+    assert p4 is not None
+    assert st4["teacher_status"] == "context_mismatch"
+    assert "GOLD_WIN" not in p4.chosen
+    assert st4["chosen_source"] == "student"
+
+    p5, st5 = score_mod.score_prompt_rollouts(
+        rollout_rows[4],
+        judge_backend=judge,
+        thinking_mode=False,
+        concise_thinking_hint=False,
+        min_margin=5.0,
+        reject_strategy="near_miss",
+        frontier_record=frontier_map.get(("s_tie", 0)),
+        has_frontier_pool=True,
+    )
+    assert p5 is None
+    assert st5["teacher_status"] == "matched"
+
+    # End-to-end CLI check with --static-only + --emit-nested-sizes
+    rollouts_path = tmp_path / "rollouts.jsonl"
+    rollouts_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rollout_rows[:4]) + "\n", encoding="utf-8")
+    out_jsonl = tmp_path / "pairs.jsonl"
+    summary_json = tmp_path / "summary.json"
+    rc = score_mod.main([
+        "--rollouts-jsonl", str(rollouts_path),
+        "--frontier-jsonl", str(frontier_path),
+        "--output-jsonl", str(out_jsonl),
+        "--summary-json", str(summary_json),
+        "--static-only",
+        "--min-margin", "5.0",
+        "--emit-nested-sizes", "1,2",
+    ])
+    assert rc == 0
+    summary = json.loads(summary_json.read_text(encoding="utf-8"))
+    assert summary["teacher_status_counts"]["matched"] == 2
+    assert summary["teacher_status_counts"]["missing"] == 1
+    assert summary["teacher_status_counts"]["context_mismatch"] == 1
+
+
+def test_merge_lora_adapters_endpoint_reproduction(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import load_file, save_file
+    import zipfile
+
+    merge_mod = _load_script("merge_lora_adapters.py")
+
+    def _make_adapter(path: Path, seed: int) -> tuple[Any, Any]:
+        g = torch.Generator().manual_seed(seed)
+        a_w = torch.randn(4, 16, generator=g, dtype=torch.float32)
+        b_w = torch.randn(12, 4, generator=g, dtype=torch.float32)
+        cfg = {"r": 4, "lora_alpha": 8, "peft_type": "LORA"}
+        st_path = tmp_path / f"tmp_{seed}.safetensors"
+        save_file({"base_model.model.l0.lora_A.weight": a_w, "base_model.model.l0.lora_B.weight": b_w}, str(st_path))
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("adapter_config.json", json.dumps(cfg))
+            zf.write(st_path, "adapter_model.safetensors")
+        return a_w, b_w
+
+    zip_a = tmp_path / "a.zip"
+    zip_b = tmp_path / "b.zip"
+    a1, b1 = _make_adapter(zip_a, 1)
+    a2, b2 = _make_adapter(zip_b, 2)
+    dw_a = 2.0 * (b1 @ a1)
+    dw_b = 2.0 * (b2 @ a2)
+
+    for alpha, expected in ((0.0, dw_a), (1.0, dw_b), (0.5, 0.5 * dw_a + 0.5 * dw_b)):
+        out_zip = tmp_path / f"m_{alpha}.zip"
+        merge_mod.merge_adapters(zip_a, zip_b, out_zip, alpha=alpha)
+        with zipfile.ZipFile(out_zip) as zf:
+            out_st = tmp_path / f"out_{alpha}.safetensors"
+            out_st.write_bytes(zf.read("adapter_model.safetensors"))
+            sd = load_file(str(out_st))
+        got_dw = 2.0 * (sd["base_model.model.l0.lora_B.weight"].float() @ sd["base_model.model.l0.lora_A.weight"].float())
+        if alpha in (0.0, 1.0):
+            assert torch.allclose(got_dw, expected, atol=1e-4, rtol=1e-4)
+        else:
+            # Rank-4 approximation of sum of two rank-4 matrices has non-zero singular tail;
+            # verify merged update lies closer to target than either endpoint alone.
+            err_merged = float(torch.linalg.norm(got_dw - expected))
+            err_a = float(torch.linalg.norm(dw_a - expected))
+            err_b = float(torch.linalg.norm(dw_b - expected))
+            assert err_merged < min(err_a, err_b)
+
+
 
 
 

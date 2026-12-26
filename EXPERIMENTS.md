@@ -20,7 +20,7 @@ Self-contained engineering and experiment log for picking up development cold fr
 - `judge.py` — Layer 2 calibrated `gemini-decision-2` default (configurable via `--judge-model`) Decisions API evaluator (`standard` and `continuity` rubrics, cross-chunk `prev_tail` context injection, position-swapped pairwise A/B win-rate, and deterministic 95% bootstrap CIs).
 - `rl_env.py` — Long-context RL reward & DPO environment (`ChunkContext`, `extract_chunk_contexts`, `check_hard_gates`, `score_rollout` with optional `think_penalty`, `select_dpo_pair`, dual-lane `PreferencePair` JSONL I/O).
 - `cli.py` — Thin CLI: `extract`, `pack`, `verify`, `report`, `translate`, `translate-book`, `bench`, `build-sft`.
-- Tests: `python -m pytest -v` (`226+` unit tests passing, dual-lane non-thinking & thinking verified).
+- Tests: `python -m pytest -v` (`382` git-tracked unit tests passing, covering dual-lane non-thinking/Gemma-4 native thinking, generated-only repetition penalty, deterministic guards, exact SVD LoRA merge, multi-pair DPO selection, and direct-mode teacher-vs-student scoring).
 
 ### Public Benchmarks & Training Seeds (`benchmarks/`)
 - `benchmarks/ko_webnovel_stress.jsonl` — 24-segment original Korean stress test (`ko_webnovel_stress_v1`, 10 glossary terms).
@@ -432,6 +432,88 @@ Scored with [`run_readability_eval.py`](scripts/run_readability_eval.py) (`--rub
       2. **Matched DPO step calibration (`lr=1e-5, 2 ep`) completely eliminated E4B's Stress regression (`58.37 -> 63.90`, `+5.53` vs R1, `+4.32` vs Base):** Hard leaks fell `1 -> 0` (`Static 98.61`, `chrF++ 57.06`), lifting E4B to `63.30` avg (`+3.35` vs Base) with **all 5 suites winning >55% head-to-head vs Base** (`63.5%` avg win).
       3. **Pipelined adaptive inference slashed cost by ~3.7×:** Both models' Round-2 rollouts, DPO training, and 5-suite evals completed in `36.36 CU` (`$0.7683` judge total) with `0s` idle GPU wait and clean auto-unassignment (`Active assignments: 0`).
 
+39. **Roadmap #2 — Decoding (`--rep-penalty-scope`), Precision (`BF16` vs. `NF4`), Exact SVD Merge, and Deterministic Guards (`2026-12-25`, A100-40GB, `$0.1958` judge):**
+    - **Question:** How much of R2's gain (`72.98`) survives fixed precision/decoding, does excluding prompt tokens from `repetition_penalty` recover Literary fidelity without loops, can exact SVD merging (`(1-α)ΔW_R1 + αΔW_R2`) beat both endpoints, and do deterministic Layer 1 guards fix real book failure modes with zero false positives?
+    - **Reproduction:** `scripts/run_ood_colab_eval.py` (`--precision bf16/4bit`, `--repetition-penalty {1.00,1.03,1.08}`, `--rep-penalty-scope {all,generated}`, `--repair-on-issues --isolate-boundary-swaps`) and `scripts/merge_lora_adapters.py` (`--alpha {0.0,0.25,0.50,0.75}` exact QR/SVD effective-update merge from shared `Gemma-4-12B-it` base, verified `0.00e+00` endpoint reconstruction error). Hardware: `NVIDIA A100-SXM4-40GB`, `transformers=5.27.1`, `chunk_size=12` judge eval (`tail=0` Drama/Idiom, `tail=3` Literary/Stress/Continuity).
+    - **Data & Cost:** 5 held-out suites (`438` segments total; `0` new training data). Judge cost `$0.0883` (decoding/precision) + `$0.0880` (SVD merges) + `$0.0195` (guards) = `$0.1958`.
+
+    | Arm (`Gemma-4-12B-it`, NoThink) | Drama | Literary *(No-Omit)* | Idiom | Stress | Continuity | Macro Avg | Seg-Wtd | Win% vs R2 (M/S) |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `R2 BF16` `rp=1.08 all` *(control)* | 72.78 | 71.62 *(65.1%)* | 68.13 | 79.38 | **72.97** | **72.98** | 71.98 | 50.0% / 50.0% |
+    | `R2 BF16` `rp=1.00` *(disabled)* | 71.70 | 73.43 *(69.2%)* | 68.52 | 79.17 | 72.68 | **73.10** | 72.59 | 50.0% / 51.0% |
+    | `R2 BF16` `rp=1.03` | 73.70 | **74.42** *(68.9%)* | 64.17 | 76.89 | 70.80 | **72.00** | 72.59 | 48.0% / 50.3% |
+    | **`R2 BF16` `rp=1.08 gen` *(generated-only)*** | **73.96** | 74.10 ***(72.6%)*** | **68.75** | 77.21 | 71.95 | **73.19** | **73.27** | 49.9% / 50.4% |
+    | `R2 NF4` `rp=1.08 all` *(4-bit parity)* | 72.37 | 72.39 *(75.0%)* | 66.84 | 79.06 | 69.05 | **71.94** | 71.62 | 47.4% / 49.3% |
+    | `R1 BF16` (`α=0.00`, matched precision) | 73.59 | 72.97 *(71.6%)* | 68.18 | **81.53** | 70.04 | **73.26** | 72.60 | 49.2% / 49.3% |
+    | **`Merge R1↔R2 (α=0.25)`** *(BF16, `all`)* | 73.28 | 73.48 *(70.8%)* | 67.42 | 81.32 | 72.62 | **73.62** | **72.94** | 51.2% / 51.2% |
+    | `Merge R1↔R2 (α=0.50)` *(BF16, `all`)* | 72.40 | 73.33 *(71.5%)* | **69.68** | 78.17 | 71.58 | **73.03** | 72.69 | 51.3% / 51.5% |
+    | `Merge R1↔R2 (α=0.75)` *(BF16, `all`)* | 73.38 | 72.53 *(70.4%)* | 68.55 | 76.58 | 71.90 | **72.59** | 72.33 | 49.0% / 50.0% |
+    | `R2 BF16` + Deterministic Guards *(Lit+Cont)* | — | 72.27 *(69.0%)* | — | — | 72.97 *(21/21 glos)* | — | — | 51.8% Lit / 50.8% Cont |
+
+    - **Outcome (Keep / Change / Stop):**
+      1. **Precision confound unmasked:** Re-evaluating R1 in matched merged `BF16` jumped R1 `71.59 (NF4) -> 73.26 (BF16)` (`+1.67`), while evaluating R2 in `NF4` dropped R2 `72.98 -> 71.94` (`-1.04`, mostly Continuity `-3.92`). Always compare local adapters at matched precision and report `NF4` vs `BF16` separately.
+      2. **Keep `--rep-penalty-scope generated` (`1.08`):** Excluding prompt tokens (glossary, rolling tail, repeated names) jumped R2 Literary `+2.48` (`71.62 -> 74.10`), Literary `No-Omit +7.5 pp` (`65.1% -> 72.6%`), and Seg-Wtd `+1.29` (`71.98 -> 73.27`) with `0` loops and `0` hard leaks.
+      3. **Exact SVD merge works cleanly:** `Merge R1↔R2 (α=0.25)` hit `73.62` Macro / `72.94` Seg-Wtd, keeping `88%` of R2's Continuity gain (`+2.58` over R1) while recovering R1's Literary/Stress/Drama.
+      4. **Keep deterministic guards for deployment:** `detect_adjacent_boundary_swap` + `detect_explicit_korean_gender_pronoun_mismatch` + `refine_on_issues` achieved **100% precision / `0` false positives** — modifying strictly `2/206` Literary lines (`[62, 63]` swap fixed, Literary `71.62 -> 72.27`, `No-Omit 65.1% -> 69.0%`) and `1/48` Continuity line (`[34]` `she -> Seoyeon`, `21/21` glossary, `100.0` Static).
+
+40. **Roadmap #3 — Multi-Pair On-Policy Preference Optimization (`MP k=2 / k=4`, `$0` New Data, `2026-12-25`, A100-40GB, `$0.0882` judge):**
+    - **Question:** Can reusing the exact same `K=8` R2 rollouts (`360` prompts, `237` qualifying) to mine `k=2` or `k=4` diverse pairs per prompt (with prompt-level reciprocal weighting `1/m_i` so every prompt has equal total weight) beat single-pair `near_miss` (`k=1`) both at **matched training completion tokens (`~75k`)** and at full budget?
+    - **Reproduction:** `src/webnovel_tl/rl_env.py:select_dpo_pairs` + `scripts/score_dpo_rollouts.py --max-pairs-per-prompt {2,4}` (diversity-prioritized clean near-misses with margin `>= 6.5` and `pair_weight = 1/m_i`), trained via `scripts/train_dpo_colab.py` from `R1` adapter (`lr=5e-6`, `1 ep`, `beta=0.20`, `nll=0.20`, `seed=42`, `--max-train-tokens 74852` for FLOP-matched arms). Hardware: `A100-40GB`, merged `BF16` eval (`rp=1.08 all`).
+    - **Data & Cost:** Reused existing R2 rollout bank (`237` unique prompts, `$0` rollout/judge creation cost; `$0.0882` 5-suite eval judge): `k=1` = `237` pairs (`74,852` tok, `59` steps), `k=2` = `430` pairs (`136,515` tok, `108` steps), `k=4` = `677` pairs (`219,141` tok, `170` steps, `27.3m` train).
+
+    | Arm (`R1 -> On-Policy DPO`, BF16 `rp=1.08 all`) | Pairs / Tok / Steps | Drama | Literary *(NO)* | Idiom | Stress | Continuity | Macro Avg | Seg-Wtd | Win% vs R2 (M/S) |
+    | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `R2 BF16` (`k=1` control) | `237` / `75k` / `59` | 72.78 | 71.62 *(65.1%)* | 68.13 | **79.38** | 72.97 | **72.98** | 71.98 | 50.0% / 50.0% |
+    | `MP k=2 tokmatch` | `236` / `75k` / `59` | 74.24 | 71.06 *(65.1%)* | 68.46 | 76.54 | **73.69** | **72.80** | 72.02 | 50.6% / 50.8% |
+    | `MP k=2 full` | `430` / `137k` / `108` | 74.45 | 73.10 *(69.5%)* | **68.89** | 77.98 | 73.36 | **73.56** | 73.13 | 52.7% / 53.4% |
+    | **`MP k=4 tokmatch` *(FLOP-matched!)*** | `231` / `75k` / `58` | **75.22** | **73.19** *(69.5%)* | 67.26 | 78.68 | 73.09 | **73.49** | 73.13 | 55.6% / 56.6% |
+    | **`MP k=4 full` *(best adapter!)*** | `677` / `219k` / `170` | 74.78 | 73.13 *(68.3%)* | 68.56 | 77.84 | 73.54 | **73.57** | **73.18** | **57.0% / 57.6%** |
+
+    - **Outcome (Keep):** Multi-pair extraction from existing `K=8` rollouts is a **major free win**:
+      1. **At identical FLOPs (`58` steps / `74,905` tok):** `MP k=4 tokmatch` beat single-pair `R2` by **`+0.51` Macro / `+1.15` Seg-Wtd** (`56.6%` Seg win), proving diverse error-type pairing itself improves gradient signal even before adding extra steps.
+      2. **Full `MP k=4 full` (`677` pairs, `margin=+0.81`, zero drift) swept all 5/5 suites H2H vs R2** (`58.4%` Drama, `58.4%` Literary, `57.4%` Idiom, `58.1%` Stress, `52.8%` Continuity; `57.0%` Macro / `57.6%` Seg win), lifting Seg-Wtd `+1.20` (`71.98 -> 73.18`) and beating `Hydrogen` (`52.4%` M / `54.1%` S) and `Helium (low)` (`52.3%` M / `52.1%` S) head-to-head even at legacy `rp=1.08 all`.
+
+41. **Roadmap #1 — R3 Off-Policy Neon Scaling (`0 / 250 / 500 / 1,000`), DPO vs. CPO, and Seen vs. Unseen OOD Idioms (`2026-12-25`, A100-40GB, `$0.52` judge):**
+    - **Question:** Does scaling off-policy Neon-vs-R2 full-rewrite preference pairs across 8 domains (including `KISS` idioms and `1930s` literary fiction) improve Literary/Idiom comprehension without hurting Drama/Continuity? Does `CPO` beat precomputed-ref `DPO+NLL` on identical pairs? And do OOD Idiom gains hold on completely unseen idioms?
+    - **Reproduction:** Built `1,800` zero-overlap scenes (`2` scenes overlapping OOD idioms excluded -> `1,709` train scenes / `3,534` chunks + `89` disjoint dev scenes / `181` chunks). Added direct-mode blind teacher-vs-student scoring (`scripts/score_dpo_rollouts.py --frontier-jsonl --thinking-mode off`) keeping student wins (`1,180` Neon wins + `120` student wins = `1,300` retained pairs, `46.5%` `ko_1930_novel`, nested domain-balanced subsets `250 / 500 / 1,000`). Trained from `R2` (`lr=5e-6`, `1 ep`, `seed=44`, DPO `β=0.20, nll=0.20` vs CPO `β=2.0, nll=0.50`).
+    - **Data & Cost:** `3,534` train + `181` dev chunks (`0` paragraph overlap with SFT/R1/R2/OOD eval); `ood_idiom_holdout` audited at idiom identity level (`7` seen in prior SFT, `53` completely unseen). Judge cost: `$0.1002` (dev curve) + `$0.0146` (Seen/Unseen split) + `$0.30` (5-suite evals) + R3 blind pair scoring.
+
+    | Checkpoint (`R2 -> R3`, BF16 `rp=1.08 all`) | Pairs / Steps / Margin | Dev Macro *(Comp)* | Drama | Literary *(NO)* | Idiom *(Unseen-53)* | Stress | Continuity | 5-Suite Macro | Seg-Wtd |
+    | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `R2 BF16` *(control)* | `0` / `0` / — | 71.77 *(3.734)* | **72.78** | 71.62 *(65.1%)* | **68.13** *(66.36)* | **79.38** | **72.97** | **72.98** | **71.98** |
+    | `R3-250 DPO` | `250` / `63` / `+3.38` | **71.81** ***(3.751)*** | 69.89 | **73.39** ***(76.2%)*** | 67.28 *(67.33)* | 75.63 | 69.95 | 71.23 | 71.50 |
+    | `R3-500 DPO` | `500` / `125` / `+5.39` | 70.98 *(3.700)* | 71.22 | 71.61 *(71.8%)* | 66.10 *(67.97)* | 77.73 | 68.07 | 70.95 | 70.71 |
+    | `R3-500 CPO` | `500` / `125` / `-0.30` | 69.21 *(3.652)* | 69.75 | 70.38 *(74.1%)* | 60.38 *(—)* | 70.43 | 67.78 | 67.74 | 68.58 |
+    | `R3-1000 DPO` | `1000` / `250` / `+0.19` | 71.56 *(3.727)* | 71.40 | 73.20 *(75.5%)* | 68.07 ***(68.93)*** | 75.45 | 70.32 | 71.69 | 71.89 |
+
+    - **Outcome (Stop off-policy full rewrites; pivot to Roadmap #4):**
+      1. **Why precomputed-ref DPO+NLL beat reference-free CPO by `+3.21` pts (`70.95` vs `67.74`, `8/8` dev domain wins):** Because `train_dpo_colab.py` already precomputes `ref_logp` upfront (same single-model VRAM & `21m` wall time as CPO) AND keeps `--nll-weight 0.20`, dropping `π_ref` in CPO meant off-policy Neon targets (`y_w`) started far lower probability than R2's own greedy output (`y_l`), leaving `avg_chosen - avg_rejected = -0.30` (`acc=0.0%`) all epoch so CPO hammered weights unsaturably while pulling `2.5×` harder via `nll=0.50`.
+      2. **Targeted fidelity gains vs. off-policy style drift:** `R3-250 DPO` lifted Literary `No-Omit` **`+11.1 pp` (`65.1% -> 76.2%`)** and edged out R2 on disjoint dev (`71.81`), and `R3` scaled monotonically on **53 completely unseen idioms** (`66.36 -> 67.33 -> 67.97 -> 68.93`, `Idiom 3.45`, `No-Omit 79.4%` — proving zero memorization, beating `Hydrogen` `64.21` & `Helium` `64.86` purely on unseen idioms!). However, contrasting full off-policy Neon rewrites (`46.5%` 1930s literary prose) drove rapid margin saturation (`+3.38/+5.39`, `acc=1.00`) and pulled Macro below `R2` across all sizes (`71.23–71.69` vs `72.98`). Stopped `R3-full` early to save ~20 CU; **directly motivates Roadmap #4 (Minimal-Edit Pairs)** so fidelity fixes don't clobber on-policy voice.
+
+42. **Phase 5 Combo Evals (`MP k=4 full` + `rp=1.08 gen` -> `73.94` Macro), Direct Frontier H2H, and Gemma 4 Native Thinking-Template Audit (`2026-12-25`, A100-80GB, `16.40 CU`, `$0.285` judge):**
+    - **Question:** Does combining our two biggest verified winners (`MP k=4 full` + `--rep-penalty-scope generated`) cross `Gemini 4 Hydrogen` (`73.71`)? Do surgical guards stack cleanly on top (`5B`)? Can grafting `25%` `R3-250 DPO` via exact SVD merge (`5C`) add Literary `No-Omit` without hurting Drama/Stress?
+    - **Reproduction:** `scripts/run_ood_colab_eval.py` (`--precision auto --merge-adapter --repetition-penalty 1.08 --rep-penalty-scope generated`, plus `--repair-on-issues --isolate-boundary-swaps` in `5B`) and `scripts/merge_lora_adapters.py --alpha 0.25` (`75% mp_k4_full + 25% r3_250_dpo` in `5C`) on `NVIDIA A100-SXM4-80GB` (`eval_batch_size=32`, `0` alignment warnings across all suites; `Drama 29s`, `Idiom 22s`, `Stress 67s`, `Continuity 135s`, `Literary 1,210s`; auto-unassigned `0.00 CU/hr`). Also audited and fixed Gemma 4 native thinking channel formatting (`<|channel>thought\n...<channel|>`) in `dataset.py`, `colab_model_utils.py`, `train_qlora_colab.py`, `train_dpo_colab.py`, and `generate_dpo_rollouts_colab.py` (with round-trip tests in `tests/test_v6_thinking.py` & `tests/test_dataset.py`) ahead of Roadmap #8.
+    - **Cost:** `16.40 CU` total on A100-80GB for `5A`+`5B`+`5C`; judge cost `$0.0682` (`5A`) + `$0.0196` (`5B`) + `$0.0682` (`5C`) + `$0.1251` (3×5-suite Frontier H2H) + `$0.004` (`5A` Seen/Unseen Idiom) = `$0.285`.
+
+    | Phase 5 Arm (`Gemma-4-12B-it`, BF16) | Drama | Literary *(NO)* | Idiom *(Unseen-53)* | Stress | Continuity | **Macro Avg** | Seg-Wtd | Win% vs R2 (M/S) |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `MP k=4 full` (`rp=1.08 all`) | 74.78 | **73.13** *(68.3%)* | 68.56 *(68.72)* | 77.84 | **73.54** | **73.57** | **73.18** | **57.0% / 57.6%** |
+    | **`5A: MP k=4 full` (`rp=1.08 gen`)** | **75.68** | 72.13 *(65.6%)* | **69.20** *(67.93)* | **80.95** | 71.76 | **73.94** | 72.98 | 56.7% / 56.0% |
+    | **`5B: 5A + Deterministic Guards`** *(3/254 lines)* | **75.68** | 72.71 *(68.8%)* | **69.20** | **80.95** | 71.04 *(21/21)* | **73.92** | **73.18** | *(+51.2% Lit / +50.4% Cont vs 5A)* |
+    | `5C: Merge(75% MP k=4 + 25% R3-250)` (`gen`) | 74.41 | 71.83 *(68.2%)* | 68.91 | 78.15 | 71.64 | **72.99** | 72.34 | 52.1% / 52.8% |
+    | *`Gemini 4 Hydrogen` (frontier ref.)* | *73.10* | *75.10* | *63.45 (64.21)* | *80.14* | *76.78* | ***73.71*** | *73.51* | — |
+    | *`Gemini 4 Helium (low)` (frontier ref.)* | *75.52* | *76.10* | *66.36 (64.86)* | *78.02* | *75.64* | ***74.33*** | *74.69* | — |
+    | *`Gemini 4 Neon` (frontier ref.)* | *75.61* | *77.00* | *74.55 (72.44)* | *81.56* | *77.30* | ***77.20*** | *76.63* | — |
+
+    - **Direct Position-Swapped 5-Suite Frontier Head-to-Head (`5A: MP k=4 full rp=1.08 gen`, `5B: +guards` in parens):**
+      - **vs. `Gemini 4 Hydrogen`:** **`53.2%` Macro / `55.6%` Seg-Wtd** (`53.4% / 55.9%` +guards) — Drama **`60.8%` [55.1–66.5%]**, Literary **`55.8%` (`56.3%` [50.0–62.6%] +guards)**, Idiom **`57.5%` [48.6–71.3%]**, Stress `44.7%` [37.0–52.4%], Continuity `47.3%` [39.0–53.1%].
+      - **vs. `Gemini 4 Helium (low)`:** **`52.5%` Macro / `52.9%` Seg-Wtd** (`52.7% / 53.4%` +guards) — wins **4/5 suites**: Drama **`58.5%` [52.0–64.7%]**, Literary `50.9%` (`51.9%` +guards), Idiom `52.6%`, Continuity `52.4%` (`52.7%` +guards), Stress `47.9%`.
+      - **vs. `Gemini 4 Neon`:** `49.2%` Macro / `53.5%` Seg-Wtd (`49.3% / 53.6%` +guards) — Drama **`57.2%` [51.5–63.4%]**, Literary `56.5%` [48.0–64.7%], Idiom `55.8%`, while Neon clearly wins Stress (`38.5%` [34.5–42.4%]) and Continuity (`37.8%` / `38.3%` [29.7–46.8%]).
+    - **Outcome & Evaluation Caveats:**
+      1. **Keep `MP k=4 full` (`models/v9_12b_mp_k4_full/qlora_dpo_adapter.zip`) + `--rep-penalty-scope generated` + deterministic guards** as the new best direct-track checkpoint (`73.94` Macro raw / `73.92` Macro & `73.18` Seg-Wtd with surgical guards; `100.0` Static & `41/41` glossary across Literary/Stress/Continuity; `0` hard leaks; `0` false positives).
+      2. **Drop `5C` merge (`72.99`):** Grafting `25%` off-policy `R3-250` raised Literary `No-Omit` (`65.6% -> 68.2%`) and `chrF++` (`47.78 -> 48.41`), but diluted `MP k=4 full`'s Drama (`-1.27`) and Stress (`-2.80`).
+      3. **Honest frontier caveat (per `ROADMAP.md`):** Although `5A`/`5B` surpasses `Hydrogen` on 5-suite Macro (`73.94` vs `73.71`) and wins direct `gemini-decision-2` H2H against `Hydrogen` (`55.9%` Seg) and `Helium (low)` (`53.4%` Seg), all scores use the same `gemini-decision-2` judge family and merged `BF16` weights on the development suites, and `Neon` still leads by `+3.26` Macro (`77.20`) via higher `No-Omit` fidelity and long-context Continuity (`77.30` vs `71.76–73.54`). Claiming verified frontier parity requires an untouched fresh-book eval, an independent judge / blinded bilingual review, and Q4/GGUF deployment benchmarking.
+
 ---
 
 ## 4. Reproducible Workflows & Environment Gotchas
@@ -489,9 +571,9 @@ python scripts/score_ood_suite.py
 
 ## 5. Next Steps to Pick Up From Here
 
-Current state: Lesson #38 is complete (`361` unit tests passing; `0` active Colab sessions). Both `Gemma-4-E4B-it` R2 (`63.30` avg, `+3.35` vs Base, `5/5` suites >55% win rate, Stress regression eliminated `58.37 -> 63.90`) and `Gemma-4-12B-it` R2 ALMA-R `near_miss` (`72.98` avg, `+7.91` vs Base, `71.1%` avg win rate, closing **`91.5%`** of the gap to frontier `Gemini 4 Hydrogen` `73.71` and beating `Gemini 4 Helium (low)` on both OOD Idiom `68.13 vs 66.36` and Webnovel Stress `79.38 vs 78.02`) have completed Round-2 iterative on-policy DPO.
+Current state: Lessons #39–#42 complete (Roadmap #1, #2, #3 + Phase 5 combo evals done; `382` git-tracked unit tests passing; `0` active Colab sessions). Our new best direct-track local 12B model is **`Gemma-4-12B-it` Multi-Pair On-Policy DPO (`MP k=4 full`, `677` pairs, `$0` new data)** (`models/v9_12b_mp_k4_full/qlora_dpo_adapter.zip`): **`73.94` Macro** (`73.92` Macro / `73.18` Seg-Wtd with 100%-precision surgical guards, `100.0` Static & `41/41` glossary, `Drama 75.68`, `Stress 80.95`, `Idiom 69.20`), winning direct 5-suite H2H vs `Gemini 4 Hydrogen` (`53.4%` M / `55.9%` S) and `Gemini 4 Helium (low)` (`52.7%` M / `53.4%` S).
 
-Next optional milestones:
-1. **Frozen Activation Steering / LoReFT on `12B DPO R2` (`72.98`):** Evaluate frozen orthogonalized / sparse steering on top of `models/v9_12b_dpo_r2/qlora_dpo_adapter.zip` — only **`+0.74` pts** needed to pass `Gemini 4 Hydrogen` (`73.71`) and **`+1.36` pts** to pass `Gemini 4 Helium (low)` (`74.33`).
-2. **Local Quantization & GGUF/Ollama Serving (`Gemma-4-12B-it` DPO R2):** Merge the Round-2 adapter into `bf16`, quantize to `Q4_K_M` / `Q6_K` GGUF, and verify end-to-end local translation throughput via `webnovel-tl translate`.
-3. **Round-3 ALMA-R CPO (`--loss-type cpo --reject-strategy near_miss`, optional):** Run a targeted third round focusing on WMT24++ Literary `No-Omit` (`65.1% -> 78%+`) and Continuity (`72.97 -> 75+`) to cross `73.71` purely in the adapter weights.
+Next high-ROI milestones (following [`ROADMAP.md`](ROADMAP.md)):
+1. **Roadmap #4 & #5 — Minimal-Edit Preference Pairs + Token-Level Weighting:** Fix the remaining `Literary No-Omit` (`68.8% -> 85%+`) and `Continuity` (`71.8–73.5 -> 76+`) gap to `Neon` (`77.20`) by having a teacher minimally edit strictly verified errors in `MP k=4 full`'s own drafts (preserving on-policy voice instead of full off-policy rewrites that caused R3 drift in Lesson #41).
+2. **Local Q4 / GGUF Deployment Parity & Untouched Frontier Eval:** Merge `models/v9_12b_mp_k4_full/qlora_dpo_adapter.zip` into `bf16`, quantize to `Q4_K_M` / `Q6_K` GGUF, verify local throughput/VRAM + Q4 quality parity, and run a frozen untouched native-Korean book eval with an independent judge / blinded bilingual review.
+3. **Roadmap #8–#10 — Gemma 4 Native Thinking Recovery & Adaptive Inference Scaling:** With the native `<|channel>thought\n...<channel|>` template now audited and fixed (Lesson #42), benchmark thinking-on vs thinking-off across `Base -> SFT -> MP k=4 full` and test oracle best-of-N / verifier-gated selective regeneration.

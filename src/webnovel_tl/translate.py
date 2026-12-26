@@ -23,16 +23,27 @@ from webnovel_tl.ir import (
     assert_valid_document,
 )
 from webnovel_tl.readability import (
+    detect_adjacent_boundary_swaps,
     detect_elder_honorific_downgrade,
+    detect_explicit_ko_pronoun_polarity_mismatch,
     detect_length_ratio_outlier,
     detect_pronoun_gender_mismatch,
     detect_unbalanced_quotes,
     detect_unexpected_first_person_shift,
 )
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
-_PREOPENED_THINK_RE = re.compile(r"^[\s\S]*?</think>", re.IGNORECASE)
-_UNCLOSED_THINK_RE = re.compile(r"<think>[\s\S]*$", re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(
+    r"<think>.*?</think>|<\|channel>thought[\s\S]*?<channel\|>",
+    re.IGNORECASE | re.DOTALL,
+)
+_PREOPENED_THINK_RE = re.compile(
+    r"^[\s\S]*?(?:</think>|<channel\|>)",
+    re.IGNORECASE,
+)
+_UNCLOSED_THINK_RE = re.compile(
+    r"(?:<think>|<\|channel>thought\b)[\s\S]*$",
+    re.IGNORECASE,
+)
 _CODE_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n([\s\S]*?)\n```\s*$")
 _NUMBERED_LINE_RE = re.compile(r"^\s*\[(\d+)\]\s*(.*)$")
 _TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
@@ -66,6 +77,9 @@ class TranslateConfig:
     concise_thinking_hint: bool = False
     enable_refine: bool = False
     refine_concise_thinking_hint: bool = False
+    repair_on_issues: bool = False
+    isolate_boundary_swaps: bool = False
+    lookahead_paragraphs: int = 0
 
 
 @dataclass(frozen=True)
@@ -75,6 +89,8 @@ class TranslationResult:
     translations: tuple[str, ...]
     chunk_count: int
     warnings: tuple[str, ...]
+    repaired_chunks: int = 0
+    isolated_swap_lines: int = 0
 
 
 def chunk_paragraphs(
@@ -136,6 +152,7 @@ def build_translation_messages(
     active_glossary: Sequence[GlossaryEntry] = (),
     prev_summary: str = "",
     rolling_tail: Sequence[str] = (),
+    lookahead_source: Sequence[str] = (),
     source_lang: SourceLang = SourceLang.KO,
     genre: str = "",
     concise_thinking_hint: bool = False,
@@ -191,6 +208,14 @@ def build_translation_messages(
 
     numbered_source = "\n".join(f"[{idx}] {para}" for idx, para in enumerate(paragraphs, start=1))
     sections.append(f"Source Paragraphs:\n{numbered_source}")
+    if lookahead_source:
+        ahead_lines = [line.strip() for line in lookahead_source if line and line.strip()]
+        if ahead_lines:
+            sections.append(
+                "Upcoming Source Context (read-only for pronoun/continuity disambiguation; "
+                "do NOT translate these lines and do NOT spoil future reveals early):\n"
+                + "\n".join(f"- {line}" for line in ahead_lines)
+            )
     return system_prompt, "\n\n".join(sections)
 
 
@@ -242,6 +267,11 @@ def collect_draft_issues(
             issues.append(
                 f"[{idx}] Fix third-person pronoun gender to match the Active Glossary character."
             )
+        elif detect_explicit_ko_pronoun_polarity_mismatch(raw, clean_draft):
+            issues.append(
+                f"[{idx}] Fix third-person pronoun gender to match the explicit Korean pronoun "
+                "('그는/그가/그도' -> he, '그녀' -> she)."
+            )
         outlier = detect_length_ratio_outlier(raw, clean_draft)
         if outlier == "too_short":
             issues.append(
@@ -251,6 +281,12 @@ def collect_draft_issues(
             issues.append(
                 f"[{idx}] Translation looks overly padded vs. source; remove invented details or commentary."
             )
+
+    for i, j in detect_adjacent_boundary_swaps(paragraphs, draft_translations):
+        issues.append(
+            f"[{i + 1}]-[{j + 1}] Possible sentence bleed across adjacent paragraphs; "
+            "align every sentence strictly to its own source paragraph."
+        )
 
     if detect_unexpected_first_person_shift(paragraphs, draft_translations, prev_tail=prev_tail):
         issues.append(
@@ -406,6 +442,104 @@ def parse_numbered_translation(
     return tuple(lines), [warning]
 
 
+def _isolate_swapped_chunk_lines(
+    chunk: Sequence[str],
+    chunk_translations: tuple[str, ...],
+    backend: ChatBackend,
+    *,
+    glossary: Sequence[GlossaryEntry],
+    prev_summary: str,
+    rolling_tail: Sequence[str],
+    config: TranslateConfig,
+) -> tuple[tuple[str, ...], int]:
+    """Re-translate only adjacent boundary-swapped lines individually (1 paragraph at a time)."""
+    swaps = detect_adjacent_boundary_swaps(chunk, chunk_translations)
+    if not swaps:
+        return chunk_translations, 0
+
+    flagged_indices = sorted({idx for pair in swaps for idx in pair})
+    updated = list(chunk_translations)
+    replaced = 0
+    for line_idx in flagged_indices:
+        line_raw = chunk[line_idx]
+        line_glossary = filter_active_glossary(glossary, (line_raw,))
+        if config.rolling_tail_paragraphs > 0:
+            prior = [t for t in (*rolling_tail, *updated[:line_idx]) if t and t.strip()]
+            line_tail: tuple[str, ...] = tuple(prior[-config.rolling_tail_paragraphs :])
+        else:
+            line_tail = ()
+        sys_p, usr_p = build_translation_messages(
+            (line_raw,),
+            active_glossary=line_glossary,
+            prev_summary=prev_summary,
+            rolling_tail=line_tail,
+            source_lang=config.source_lang,
+            genre=config.genre,
+            concise_thinking_hint=config.concise_thinking_hint,
+        )
+        raw_one = backend.complete(sys_p, usr_p)
+        parsed_one, one_warnings = parse_numbered_translation(raw_one, 1)
+        if not one_warnings and parsed_one and parsed_one[0].strip():
+            updated[line_idx] = parsed_one[0].strip()
+            replaced += 1
+    return tuple(updated), replaced
+
+
+def _repair_chunk_on_issues(
+    chunk: Sequence[str],
+    chunk_translations: tuple[str, ...],
+    backend: ChatBackend,
+    *,
+    active_glossary: Sequence[GlossaryEntry],
+    prev_summary: str,
+    rolling_tail: Sequence[str],
+    config: TranslateConfig,
+    chunk_idx: int,
+    warnings: list[str],
+) -> tuple[tuple[str, ...], bool]:
+    """Run a targeted single-pass repair only when Layer 1 detects draft issues; accept only if strictly better."""
+    issues = collect_draft_issues(
+        chunk,
+        chunk_translations,
+        active_glossary,
+        prev_tail=rolling_tail,
+    )
+    if not issues:
+        return chunk_translations, False
+
+    ref_sys, ref_user = build_refinement_messages(
+        chunk,
+        chunk_translations,
+        active_glossary=active_glossary,
+        prev_summary=prev_summary,
+        rolling_tail=rolling_tail,
+        source_lang=config.source_lang,
+        genre=config.genre,
+        concise_thinking_hint=config.refine_concise_thinking_hint,
+        draft_issues=issues,
+    )
+    ref_raw = backend.complete(ref_sys, ref_user)
+    ref_translations, ref_warnings = parse_numbered_translation(ref_raw, len(chunk))
+    dropped_line = any(
+        orig.strip() and not ref.strip()
+        for orig, ref in zip(chunk_translations, ref_translations)
+    )
+    if ref_warnings or dropped_line:
+        reason = "; ".join(ref_warnings) if ref_warnings else "empty repaired line(s)"
+        warnings.append(f"Chunk {chunk_idx} (repair fallback): {reason}")
+        return chunk_translations, False
+
+    new_issues = collect_draft_issues(
+        chunk,
+        ref_translations,
+        active_glossary,
+        prev_tail=rolling_tail,
+    )
+    if len(new_issues) < len(issues):
+        return ref_translations, True
+    return chunk_translations, False
+
+
 def translate_paragraphs(
     paragraphs: Sequence[str],
     backend: ChatBackend,
@@ -427,6 +561,8 @@ def translate_paragraphs(
     )
     all_translations: list[str] = []
     warnings: list[str] = []
+    repaired_chunks = 0
+    isolated_swap_lines = 0
     rolling_tail: list[str] = (
         [t.strip() for t in initial_rolling_tail if t and t.strip()][
             -config.rolling_tail_paragraphs :
@@ -444,11 +580,16 @@ def translate_paragraphs(
                 active_glossary=active_glossary,
                 prev_summary=prev_summary,
                 rolling_tail=(),
+                lookahead_source=(
+                    paragraphs[start_i + len(chunk) : start_i + len(chunk) + config.lookahead_paragraphs]
+                    if config.lookahead_paragraphs > 0
+                    else ()
+                ),
                 source_lang=config.source_lang,
                 genre=config.genre,
                 concise_thinking_hint=config.concise_thinking_hint,
             )
-            for (_, chunk), active_glossary in zip(chunks, chunk_glossaries)
+            for (start_i, chunk), active_glossary in zip(chunks, chunk_glossaries)
         ]
         raw_responses = list(batch_draft_fn(draft_prompts))
         if len(raw_responses) != len(chunks):
@@ -463,6 +604,17 @@ def translate_paragraphs(
             )
             for warning in chunk_warnings:
                 warnings.append(f"Chunk {chunk_idx}: {warning}")
+            if config.isolate_boundary_swaps:
+                chunk_translations, n_iso = _isolate_swapped_chunk_lines(
+                    chunk,
+                    chunk_translations,
+                    backend,
+                    glossary=glossary,
+                    prev_summary=prev_summary,
+                    rolling_tail=(),
+                    config=config,
+                )
+                isolated_swap_lines += n_iso
             parsed_chunks.append(chunk_translations)
 
         if config.enable_refine:
@@ -515,6 +667,35 @@ def translate_paragraphs(
                 else:
                     reason = "; ".join(ref_warnings) if ref_warnings else "empty refined line(s)"
                     warnings.append(f"Chunk {chunk_idx} (refine fallback): {reason}")
+        elif config.repair_on_issues:
+            effective_refine_backend = refine_backend or backend
+            for chunk_idx, ((_, chunk), active_glossary) in enumerate(zip(chunks, chunk_glossaries)):
+                repaired_tl, did_repair = _repair_chunk_on_issues(
+                    chunk,
+                    parsed_chunks[chunk_idx],
+                    effective_refine_backend,
+                    active_glossary=active_glossary,
+                    prev_summary=prev_summary,
+                    rolling_tail=(),
+                    config=config,
+                    chunk_idx=chunk_idx,
+                    warnings=warnings,
+                )
+                if did_repair:
+                    parsed_chunks[chunk_idx] = repaired_tl
+                    repaired_chunks += 1
+                    if config.isolate_boundary_swaps:
+                        iso_tl, n_iso = _isolate_swapped_chunk_lines(
+                            chunk,
+                            parsed_chunks[chunk_idx],
+                            backend,
+                            glossary=glossary,
+                            prev_summary=prev_summary,
+                            rolling_tail=(),
+                            config=config,
+                        )
+                        parsed_chunks[chunk_idx] = iso_tl
+                        isolated_swap_lines += n_iso
 
         for chunk_translations in parsed_chunks:
             all_translations.extend(chunk_translations)
@@ -524,15 +705,23 @@ def translate_paragraphs(
             translations=tuple(all_translations),
             chunk_count=len(chunks),
             warnings=tuple(warnings),
+            repaired_chunks=repaired_chunks,
+            isolated_swap_lines=isolated_swap_lines,
         )
 
-    for chunk_idx, (_, chunk) in enumerate(chunks):
+    for chunk_idx, (start_i, chunk) in enumerate(chunks):
         active_glossary = filter_active_glossary(glossary, chunk)
+        lookahead = (
+            paragraphs[start_i + len(chunk) : start_i + len(chunk) + config.lookahead_paragraphs]
+            if config.lookahead_paragraphs > 0
+            else ()
+        )
         system_prompt, user_prompt = build_translation_messages(
             chunk,
             active_glossary=active_glossary,
             prev_summary=prev_summary,
             rolling_tail=rolling_tail,
+            lookahead_source=lookahead,
             source_lang=config.source_lang,
             genre=config.genre,
             concise_thinking_hint=config.concise_thinking_hint,
@@ -543,6 +732,18 @@ def translate_paragraphs(
         )
         for warning in chunk_warnings:
             warnings.append(f"Chunk {chunk_idx}: {warning}")
+
+        if config.isolate_boundary_swaps:
+            chunk_translations, n_iso = _isolate_swapped_chunk_lines(
+                chunk,
+                chunk_translations,
+                backend,
+                glossary=glossary,
+                prev_summary=prev_summary,
+                rolling_tail=rolling_tail,
+                config=config,
+            )
+            isolated_swap_lines += n_iso
 
         if config.enable_refine:
             issues = collect_draft_issues(
@@ -573,6 +774,32 @@ def translate_paragraphs(
             else:
                 reason = "; ".join(ref_warnings) if ref_warnings else "empty refined line(s)"
                 warnings.append(f"Chunk {chunk_idx} (refine fallback): {reason}")
+        elif config.repair_on_issues:
+            repaired_tl, did_repair = _repair_chunk_on_issues(
+                chunk,
+                chunk_translations,
+                refine_backend or backend,
+                active_glossary=active_glossary,
+                prev_summary=prev_summary,
+                rolling_tail=rolling_tail,
+                config=config,
+                chunk_idx=chunk_idx,
+                warnings=warnings,
+            )
+            if did_repair:
+                chunk_translations = repaired_tl
+                repaired_chunks += 1
+                if config.isolate_boundary_swaps:
+                    chunk_translations, n_iso = _isolate_swapped_chunk_lines(
+                        chunk,
+                        chunk_translations,
+                        backend,
+                        glossary=glossary,
+                        prev_summary=prev_summary,
+                        rolling_tail=rolling_tail,
+                        config=config,
+                    )
+                    isolated_swap_lines += n_iso
 
         all_translations.extend(chunk_translations)
 
@@ -587,6 +814,8 @@ def translate_paragraphs(
         translations=tuple(all_translations),
         chunk_count=len(chunks),
         warnings=tuple(warnings),
+        repaired_chunks=repaired_chunks,
+        isolated_swap_lines=isolated_swap_lines,
     )
 
 

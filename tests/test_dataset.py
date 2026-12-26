@@ -466,6 +466,12 @@ def test_sft_example_reasoning_dual_lane_roundtrip_and_invariants() -> None:
         format_thinking_assistant_target("  Plan here.  ", "[1] Hello.")
         == "<think>\nPlan here.\n</think>\n\n[1] Hello."
     )
+    assert (
+        format_thinking_assistant_target("  Plan here.  ", "[1] Hello.", style="gemma_channel")
+        == "<|channel>thought\nPlan here.\n<channel|>[1] Hello."
+    )
+    with pytest.raises(ValueError, match="Unsupported thinking style"):
+        format_thinking_assistant_target("Plan", "[1] Hello.", style="unknown")
 
     nested_tag_ex = SFTExample(
         "bad_1",
@@ -478,6 +484,18 @@ def test_sft_example_reasoning_dual_lane_roundtrip_and_invariants() -> None:
         reasoning="Nested </think> tag inside reasoning.",
     )
     assert any("<think>" in v for v in verify_sft_example(nested_tag_ex))
+
+    nested_channel_ex = SFTExample(
+        "bad_1b",
+        "s",
+        "sys",
+        "usr",
+        "[1] Ok.",
+        1,
+        0,
+        reasoning="Nested <channel|> delimiter inside reasoning.",
+    )
+    assert verify_sft_example(nested_channel_ex)
 
     too_long_ex = SFTExample(
         "bad_2",

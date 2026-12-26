@@ -29,7 +29,7 @@ from webnovel_tl.readability import (
 )
 from webnovel_tl.translate import build_translation_messages, filter_active_glossary
 
-_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"</?think>|<\|?channel\|?>|<\|think\|>", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -117,6 +117,7 @@ class PreferencePair:
     rejected_reasoning: str = ""
     thinking_mode: bool = False
     mask_think_loss: bool = False
+    sample_weight: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -136,6 +137,8 @@ class PreferencePair:
             record["rejected_reasoning"] = self.rejected_reasoning
         if self.mask_think_loss:
             record["mask_think_loss"] = True
+        if self.sample_weight != 1.0:
+            record["sample_weight"] = self.sample_weight
         return record
 
 
@@ -462,6 +465,8 @@ def verify_preference_pair(pair: PreferencePair) -> list[str]:
             violations.append("mask_think_loss requires non-empty chosen_reasoning")
         elif pair.chosen_reasoning != pair.rejected_reasoning:
             violations.append("mask_think_loss requires chosen_reasoning == rejected_reasoning")
+    if pair.sample_weight <= 0.0:
+        violations.append(f"sample_weight must be > 0, got {pair.sample_weight}")
     return violations
 
 
@@ -479,6 +484,7 @@ def select_dpo_pair(
     scored_candidates: Sequence[tuple[Sequence[str], RewardBreakdown]],
     *,
     min_reward_margin: float = 5.0,
+    min_chosen_completeness: float = 0.0,
     candidate_reasonings: Sequence[str] | None = None,
     thinking_mode: bool = False,
     concise_thinking_hint: bool = False,
@@ -495,6 +501,10 @@ def select_dpo_pair(
     """
     if min_reward_margin <= 0.0:
         raise ValueError(f"min_reward_margin must be > 0, got {min_reward_margin}")
+    if min_chosen_completeness < 0.0:
+        raise ValueError(
+            f"min_chosen_completeness must be >= 0, got {min_chosen_completeness}"
+        )
     if reject_strategy not in VALID_REJECT_STRATEGIES:
         raise ValueError(
             f"reject_strategy must be one of {sorted(VALID_REJECT_STRATEGIES)}, got {reject_strategy!r}"
@@ -525,7 +535,20 @@ def select_dpo_pair(
     if not clean:
         return None
 
-    chosen_paras, chosen_bd, chosen_reason = max(clean, key=lambda item: item[1].total_reward)
+    chosen_pool = (
+        [
+            item
+            for item in clean
+            if item[1].completeness_score is None
+            or item[1].completeness_score >= min_chosen_completeness
+        ]
+        if min_chosen_completeness > 0.0
+        else clean
+    )
+    if not chosen_pool:
+        return None
+
+    chosen_paras, chosen_bd, chosen_reason = max(chosen_pool, key=lambda item: item[1].total_reward)
     chosen_text = format_numbered_chunk(chosen_paras)
 
     if reject_strategy == "near_miss":
@@ -584,6 +607,229 @@ def select_dpo_pair(
     return pair
 
 
+def _primary_defect_tag(bd: RewardBreakdown) -> str:
+    """Identify a candidate's primary weakness for diverse multi-pair reject selection."""
+    if not bd.hard_gates.passed and bd.hard_gates.violations:
+        return f"gate:{bd.hard_gates.violations[0]}"
+    dims = [
+        (name, score)
+        for name, score in (
+            ("continuity", bd.continuity_score),
+            ("fluency", bd.fluency_score),
+            ("voice", bd.voice_score),
+            ("completeness", bd.completeness_score),
+        )
+        if score is not None
+    ]
+    if dims:
+        worst_name, _ = min(dims, key=lambda item: item[1])
+        return f"dim:{worst_name}"
+    return "static"
+
+
+def select_multi_dpo_pairs(
+    ctx: ChunkContext,
+    scored_candidates: Sequence[tuple[Sequence[str], RewardBreakdown]],
+    *,
+    max_pairs: int = 4,
+    min_reward_margin: float = 5.0,
+    min_chosen_completeness: float = 0.0,
+    candidate_reasonings: Sequence[str] | None = None,
+    thinking_mode: bool = False,
+    concise_thinking_hint: bool = False,
+    reject_strategy: str = "near_miss",
+) -> list[PreferencePair]:
+    """Select up to ``max_pairs`` diverse (chosen, rejected) pairs with equal prompt weight.
+
+    Deduplicates identical formatted translations, excludes ties / sub-margin gaps, and picks:
+    1. Lowest-scoring eligible reject (matching ``select_dpo_pair`` when ``max_pairs=1``).
+    2. Closest credible reject still clearing ``min_reward_margin`` below ``chosen``.
+    3+. Rejects with distinct primary error types (rubric dimension or gate violation), then
+        widest reward spread among remaining eligible candidates.
+
+    Each returned pair carries ``sample_weight = 1.0 / len(pairs)`` so every prompt contributes
+    total weight 1.0 regardless of how many pairs it yields.
+    """
+    if max_pairs < 1:
+        raise ValueError(f"max_pairs must be >= 1, got {max_pairs}")
+    if min_reward_margin <= 0.0:
+        raise ValueError(f"min_reward_margin must be > 0, got {min_reward_margin}")
+    if min_chosen_completeness < 0.0:
+        raise ValueError(
+            f"min_chosen_completeness must be >= 0, got {min_chosen_completeness}"
+        )
+    if reject_strategy not in VALID_REJECT_STRATEGIES:
+        raise ValueError(
+            f"reject_strategy must be one of {sorted(VALID_REJECT_STRATEGIES)}, got {reject_strategy!r}"
+        )
+    if candidate_reasonings is not None and len(candidate_reasonings) != len(scored_candidates):
+        raise ValueError(
+            f"candidate_reasonings length ({len(candidate_reasonings)}) must match "
+            f"scored_candidates ({len(scored_candidates)})"
+        )
+    if len(scored_candidates) < 2:
+        return []
+
+    reasonings = (
+        [r.strip() for r in candidate_reasonings]
+        if candidate_reasonings is not None
+        else ["" for _ in scored_candidates]
+    )
+
+    dedup_by_text: dict[str, tuple[int, Sequence[str], RewardBreakdown, str, str]] = {}
+    for orig_idx, ((paras, bd), reason) in enumerate(zip(scored_candidates, reasonings)):
+        text = format_numbered_chunk(paras)
+        prev = dedup_by_text.get(text)
+        if prev is None or bd.total_reward > prev[2].total_reward:
+            dedup_by_text[text] = (orig_idx, paras, bd, reason, text)
+    items = sorted(dedup_by_text.values(), key=lambda x: x[0])
+    if len(items) < 2:
+        return []
+
+    clean = [
+        item
+        for item in items
+        if item[2].hard_gates.passed and (not thinking_mode or bool(item[3]))
+    ]
+    if not clean:
+        return []
+
+    chosen_pool = (
+        [
+            item
+            for item in clean
+            if item[2].completeness_score is None
+            or item[2].completeness_score >= min_chosen_completeness
+        ]
+        if min_chosen_completeness > 0.0
+        else clean
+    )
+    if not chosen_pool:
+        return []
+
+    chosen = max(chosen_pool, key=lambda item: (item[2].total_reward, -item[0]))
+    chosen_bd = chosen[2]
+    chosen_reason = chosen[3]
+    chosen_text = chosen[4]
+
+    eligible_clean = [
+        item
+        for item in clean
+        if item[4] != chosen_text and (chosen_bd.total_reward - item[2].total_reward) >= min_reward_margin
+    ]
+    eligible_all = [
+        item
+        for item in items
+        if item[4] != chosen_text and (chosen_bd.total_reward - item[2].total_reward) >= min_reward_margin
+    ]
+    if not eligible_all:
+        return []
+
+    pool = list(eligible_clean if (reject_strategy == "near_miss" and eligible_clean) else eligible_all)
+    selected: list[tuple[int, Sequence[str], RewardBreakdown, str, str]] = []
+    used_texts: set[str] = set()
+    seen_defects: set[str] = set()
+
+    def _pick(cand: tuple[int, Sequence[str], RewardBreakdown, str, str]) -> None:
+        selected.append(cand)
+        used_texts.add(cand[4])
+        seen_defects.add(_primary_defect_tag(cand[2]))
+
+    # Slot 1: lowest-scoring eligible reject (exact near_miss / worst anchor).
+    slot1 = min(
+        pool,
+        key=lambda item: (item[2].total_reward, 0 if not item[2].hard_gates.passed else 1, item[0]),
+    )
+    _pick(slot1)
+
+    # Slot 2: closest credible reject (highest reward still clearing min_reward_margin).
+    if len(selected) < max_pairs:
+        rem = [item for item in pool if item[4] not in used_texts]
+        if rem:
+            slot2 = max(rem, key=lambda item: (item[2].total_reward, -item[0]))
+            _pick(slot2)
+
+    # Slots 3+: distinct primary defect types first, then max reward spacing from selected rejects.
+    while len(selected) < max_pairs:
+        rem = [item for item in pool if item[4] not in used_texts]
+        if not rem:
+            break
+        unseen = [item for item in rem if _primary_defect_tag(item[2]) not in seen_defects]
+        if unseen:
+            nxt = min(unseen, key=lambda item: (item[2].total_reward, item[0]))
+        else:
+            sel_rewards = [s[2].total_reward for s in selected]
+            nxt = max(
+                rem,
+                key=lambda item: (
+                    min(abs(item[2].total_reward - r) for r in sel_rewards),
+                    -item[0],
+                ),
+            )
+        _pick(nxt)
+
+    sys_prompt, usr_prompt = build_translation_messages(
+        ctx.source_paragraphs,
+        active_glossary=ctx.glossary,
+        prev_summary=ctx.prev_summary,
+        rolling_tail=ctx.prev_tail,
+        source_lang=ctx.source_lang,
+        genre=ctx.genre,
+        concise_thinking_hint=concise_thinking_hint,
+    )
+    weight = 1.0 / len(selected)
+    pairs: list[PreferencePair] = []
+    for _idx, _paras, rej_bd, rej_reason, rej_text in selected:
+        pair = PreferencePair(
+            case_id=ctx.case_id,
+            chunk_index=ctx.chunk_index,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            chosen=chosen_text,
+            rejected=rej_text,
+            chosen_reward=chosen_bd.total_reward,
+            rejected_reward=rej_bd.total_reward,
+            rejected_violations=rej_bd.hard_gates.violations,
+            chosen_reasoning=chosen_reason,
+            rejected_reasoning=rej_reason,
+            thinking_mode=thinking_mode,
+            sample_weight=weight,
+        )
+        assert_valid_preference_pair(pair)
+        pairs.append(pair)
+    return pairs
+
+
+def build_nested_domain_balanced_order(
+    domains: Sequence[str],
+    *,
+    seed: int = 42,
+) -> list[int]:
+    """Return a deterministic domain-balanced permutation whose prefixes are strictly nested."""
+    import random
+
+    if not domains:
+        return []
+    rng = random.Random(seed)
+    by_domain: dict[str, list[int]] = {}
+    for idx, dom in enumerate(domains):
+        by_domain.setdefault(str(dom), []).append(idx)
+    domain_keys = sorted(by_domain)
+    totals: dict[str, int] = {}
+    for d in domain_keys:
+        rng.shuffle(by_domain[d])
+        totals[d] = len(by_domain[d])
+
+    picked: dict[str, int] = {d: 0 for d in domain_keys}
+    order: list[int] = []
+    for _ in range(len(domains)):
+        active = [d for d in domain_keys if picked[d] < totals[d]]
+        best_d = min(active, key=lambda d: ((picked[d] + 0.5) / totals[d], d))
+        order.append(by_domain[best_d][picked[best_d]])
+        picked[best_d] += 1
+    return order
+
+
 def dump_dpo_jsonl(pairs: Sequence[PreferencePair]) -> str:
     """Serialize validated PreferencePair records as canonical UTF-8 JSONL."""
     lines: list[str] = []
@@ -613,6 +859,9 @@ def load_dpo_jsonl(text: str) -> list[PreferencePair]:
         mask_think_loss = obj.get("mask_think_loss", False)
         if not isinstance(mask_think_loss, bool):
             raise ValueError("field 'mask_think_loss' must be a boolean")
+        sample_weight_raw = obj.get("sample_weight", 1.0)
+        if isinstance(sample_weight_raw, bool) or not isinstance(sample_weight_raw, (int, float)):
+            raise ValueError("field 'sample_weight' must be a number")
 
         pair = PreferencePair(
             case_id=str(obj["case_id"]),
@@ -628,6 +877,7 @@ def load_dpo_jsonl(text: str) -> list[PreferencePair]:
             rejected_reasoning=rejected_reasoning,
             thinking_mode=thinking_mode,
             mask_think_loss=mask_think_loss,
+            sample_weight=float(sample_weight_raw),
         )
         assert_valid_preference_pair(pair)
         pairs.append(pair)

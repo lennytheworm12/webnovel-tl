@@ -30,6 +30,8 @@ for _cand_dir in (
 
 from colab_model_utils import (  # noqa: E402
     DEFAULT_LORA_TARGET_MODULES,
+    _apply_chat_template,
+    _build_chat_prompt_and_full,
     _compute_masked_causal_lm_loss,
     _format_eos_token_ids,
     _load_4bit_model,
@@ -651,19 +653,12 @@ def _apply_chat(
     *,
     enable_thinking: bool = False,
 ) -> str:
-    try:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=add_gen,
-            enable_thinking=enable_thinking,
-        )
-    except TypeError:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=add_gen,
-        )
+    return _apply_chat_template(
+        tokenizer,
+        messages,
+        add_generation_prompt=add_gen,
+        enable_thinking=enable_thinking,
+    )
 
 
 def _build_training_texts(
@@ -672,39 +667,26 @@ def _build_training_texts(
     *,
     thinking_mode: bool,
 ) -> tuple[str, str]:
-    """Build (prompt_text, full_text) for either non-thinking or thinking-native SFT."""
-    from webnovel_tl.dataset import format_thinking_assistant_target
-
+    """Build model-native (prompt_text, full_text) for non-thinking or thinking-native SFT."""
+    reasoning = ""
     if thinking_mode:
-        if not getattr(ex, "reasoning", "").strip():
+        reasoning = getattr(ex, "reasoning", "").strip()
+        if not reasoning:
             raise ValueError(
                 f"SFTExample {ex.example_id!r} has empty reasoning while --thinking-mode on"
             )
-        target_text = format_thinking_assistant_target(ex.reasoning, ex.assistant_response)
-    else:
-        target_text = ex.assistant_response
 
     prompt_msgs = [
         {"role": "system", "content": ex.system_prompt},
         {"role": "user", "content": ex.user_prompt},
     ]
-    full_msgs = [*prompt_msgs, {"role": "assistant", "content": target_text}]
-    prompt_text = _apply_chat(
-        tokenizer, prompt_msgs, add_gen=True, enable_thinking=thinking_mode
+    prompt_text, full_text, _ = _build_chat_prompt_and_full(
+        tokenizer,
+        prompt_msgs,
+        ex.assistant_response,
+        reasoning=reasoning,
+        enable_thinking=thinking_mode,
     )
-    full_text = _apply_chat(
-        tokenizer, full_msgs, add_gen=False, enable_thinking=thinking_mode
-    )
-    if prompt_text.endswith("<think>\n") and target_text.startswith("<think>\n"):
-        dup_prefix = prompt_text + "<think>\n"
-        if full_text.startswith(dup_prefix):
-            full_text = prompt_text + full_text[len(dup_prefix) :]
-    if not full_text.startswith(prompt_text):
-        if prompt_text.endswith("<think>\n") and target_text.startswith("<think>\n"):
-            target_suffix = target_text[len("<think>\n") :]
-        else:
-            target_suffix = target_text
-        full_text = prompt_text + target_suffix + (getattr(tokenizer, "eos_token", None) or "")
     return prompt_text, full_text
 
 

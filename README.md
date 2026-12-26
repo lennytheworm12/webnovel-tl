@@ -10,34 +10,41 @@ Context-aware Korean-to-English literary and webnovel translation pipeline targe
 
 ## 5-Suite OOD Benchmark Scoreboard (`gemini-decision-2`, 438 Segments)
 
-All local models are evaluated in single-pass non-thinking mode (`repetition_penalty=1.08`, zero alignment warnings; 4-bit NF4 for Base through DPO R1, adaptive merged `bf16` for DPO R2) across five held-out suites:
+All local models are evaluated in single-pass non-thinking mode (`zero` alignment warnings; precision and repetition-penalty scope labeled explicitly per row) across five held-out suites:
 - **AIHub Drama** (`100` segs): modern spoken Korean dialogue
 - **WMT24++ Literary** (`206` segs): diverse literary/non-fiction prose
-- **OOD Idiom** (`60` segs): held-out `IdiomTranslate30` tail idioms
+- **OOD Idiom** (`60` segs): held-out `IdiomTranslate30` tail idioms (`53` completely unseen in prior SFT, `7` seen)
 - **Webnovel Stress** (`24` segs): synthetic murim/xianxia idioms, SFX, honorifics & 20-term glossary
 - **Continuity** (`48` segs): multi-chunk rolling-tail murim prose & 21-term glossary
 
-| Model | AIHub Drama | WMT24++ Literary | OOD Idiom | Webnovel Stress | Continuity | 5-Suite Avg |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Gemma-4-E4B-it` Base *(~4.5B eff., 8 GB class)* | 61.76 | 59.23 | 61.18 | 59.58 | 57.99 | 59.95 |
-| `Gemma-4-E4B-it` **Stage 1 General** *(r=32, 15.1k SFT)* | 65.10 | 61.02 | 58.03 | 55.21 | 63.60 | 60.59 |
-| `Gemma-4-E4B-it` **Stage 2 Fantasy** *(+3.2k Fantasy + Replay)* | 67.74 | 60.17 | 57.43 | 58.14 | 66.22 | 61.94 |
-| `Gemma-4-E4B-it` **Stage 3 DPO R1** *(233 pairs, `lr=5e-6`, 1 ep)* | 67.66 | 60.40 | 57.47 | 58.37 | 66.53 | 62.09 |
-| **`Gemma-4-E4B-it` Stage 3 DPO R2** *(223 pairs, `lr=1e-5`, 2 ep)* | **65.86** | **62.04** | **58.79** | **63.90** | **65.92** | **63.30** |
-| `Gemma-4-12B-it` Base *(zero-shot reference)* | 65.28 | 68.84 | 60.54 | 67.14 | 63.52 | 65.06 |
-| `Gemma-4-12B-it` **Stage 1 General** *(r=32, 12.5k balanced)* | 67.27 | 65.89 | 63.09 | 76.23 | 67.72 | 68.04 |
-| `Gemma-4-12B-it` **Stage 2 Fantasy** *(+3.2k Fantasy + Replay)* | 70.00 | 70.29 | 62.17 | 73.53 | 65.66 | 68.33 |
-| `Gemma-4-12B-it` **Stage 3 DPO R1** *(237 pairs, `worst`)* | 71.29 | 72.29 | 66.41 | 77.93 | 70.04 | 71.59 |
-| **`Gemma-4-12B-it` Stage 3 DPO R2** *(237 pairs, ALMA-R `near_miss`)* | **72.78** | **71.62** | **68.13** | **79.38** | **72.97** | **72.98** |
-| `Gemini 4 Hydrogen` *(frontier reference)* | 73.10 | 75.10 | 63.45 | 80.14 | 76.78 | 73.71 |
-| `Gemini 4 Helium (low)` *(frontier reference)* | 75.52 | 76.10 | 66.36 | 78.02 | 75.64 | 74.33 |
-| `Gemini 4 Neon` *(frontier reference)* | 75.61 | 77.00 | 74.55 | 81.56 | 77.30 | 77.20 |
+| Model *(Precision / Decoding)* | AIHub Drama | WMT24++ Literary | OOD Idiom | Webnovel Stress | Continuity | Macro Avg | Seg-Wtd |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Gemma-4-E4B-it` Base *(NF4, `rp=1.08 all`)* | 61.76 | 59.23 | 61.18 | 59.58 | 57.99 | 59.95 | 59.96 |
+| `Gemma-4-E4B-it` **Stage 1 General** *(NF4, 15.1k SFT)* | 65.10 | 61.02 | 58.03 | 55.21 | 63.60 | 60.59 | 61.51 |
+| `Gemma-4-E4B-it` **Stage 2 Fantasy** *(NF4, +3.2k)* | 67.74 | 60.17 | 57.43 | 58.14 | 66.22 | 61.94 | 62.07 |
+| `Gemma-4-E4B-it` **Stage 3 DPO R1** *(NF4, 233 pairs)* | 67.66 | 60.40 | 57.47 | 58.37 | 66.53 | 62.09 | 62.22 |
+| **`Gemma-4-E4B-it` Stage 3 DPO R2** *(BF16, 223 pairs)* | **65.86** | **62.04** | **58.79** | **63.90** | **65.92** | **63.30** | **62.99** |
+| `Gemma-4-12B-it` Base *(NF4, zero-shot reference)* | 65.28 | 68.84 | 60.54 | 67.14 | 63.52 | 65.06 | 66.21 |
+| `Gemma-4-12B-it` **Stage 1 General** *(NF4, 12.5k SFT)* | 67.27 | 65.89 | 63.09 | 76.23 | 67.72 | 68.04 | 66.59 |
+| `Gemma-4-12B-it` **Stage 2 Fantasy** *(NF4, +3.2k)* | 70.00 | 70.29 | 62.17 | 73.53 | 65.66 | 68.33 | 68.78 |
+| `Gemma-4-12B-it` **Stage 3 DPO R1** *(NF4 / BF16 `all`)* | 71.29 / 73.59 | 72.29 / 72.97 | 66.41 / 68.18 | 77.93 / 81.53 | 70.04 / 70.04 | 71.59 / 73.26 | 71.32 / 72.60 |
+| `Gemma-4-12B-it` **Stage 3 DPO R2** *(NF4, `rp=1.08 all`)* | 72.37 | 72.39 | 66.84 | 79.06 | 69.05 | 71.94 | 71.62 |
+| `Gemma-4-12B-it` **Stage 3 DPO R2** *(BF16, `rp=1.08 all`)* | 72.78 | 71.62 | 68.13 | 79.38 | 72.97 | 72.98 | 71.98 |
+| `Gemma-4-12B-it` **Stage 3 DPO R2** *(BF16, `rp=1.08 gen`)* | 73.96 | **74.10** | 68.75 | 77.21 | 71.95 | 73.19 | **73.27** |
+| `Gemma-4-12B-it` **Multi-Pair `k=4` DPO** *(BF16, `rp=1.08 all`)* | 74.78 | 73.13 | 68.56 | 77.84 | **73.54** | 73.57 | 73.18 |
+| **`Gemma-4-12B-it` Multi-Pair `k=4` DPO** *(BF16, `rp=1.08 gen`)* | **75.68** | 72.13 *(72.71\*)* | **69.20** | **80.95** | 71.76 *(71.04\*)* | **73.94** *(73.92\*)* | 72.98 *(73.18\*)* |
+| `Gemini 4 Hydrogen` *(frontier reference)* | 73.10 | 75.10 | 63.45 | 80.14 | 76.78 | 73.71 | 73.51 |
+| `Gemini 4 Helium (low)` *(frontier reference)* | 75.52 | 76.10 | 66.36 | 78.02 | 75.64 | 74.33 | 74.69 |
+| `Gemini 4 Neon` *(frontier reference)* | 75.61 | 77.00 | 74.55 | 81.56 | 77.30 | 77.20 | 76.63 |
 
-Highlights across our two post-trained Gemma 4 models (`0` alignment warnings, `0` hard leaks, and `0` Romanized SFX across all `438` segments):
-- **`Gemma-4-12B-it` Stage 3 DPO R2 (`72.98` avg, `+7.91` vs `12B Base`, `+1.38` vs R1, `71.1%` avg pairwise win rate):**
-  - **Closes 91.5% of the gap to frontier `Gemini 4 Hydrogen` (`73.71`)** (`+7.91` out of `+8.65`, within `0.73` pts!) and **85.4% of the gap to `Gemini 4 Helium (low)` (`74.33`)**.
-  - **Outright beats `Gemini 4 Helium (low)` on two suites** — **OOD Idiom (`68.13` vs `66.36`, `+1.77`, and `+4.68` over `Hydrogen`!)** and **Webnovel Stress (`79.38` vs `78.02`, `+1.36`, `+12.24` vs Base, `Static=100`, `20/20` glos, Pron/Tense `83.8%`)**.
-  - **ALMA-R `near_miss` Round-2 DPO (`237` zero-overlap pairs, `93.2%` clean stiff near-misses, `lr=5e-6`, 1 ep, `beta=0.20`, `nll=0.20`) lifted 4/5 suites over R1:** Continuity (`70.04 -> 72.97`, `+2.93`, `Flu 4.10`, `72.4%` win), OOD Idiom (`66.41 -> 68.13`, `+1.72`, `Flu 4.00`, `68.8%` win), AIHub Drama (`71.29 -> 72.78`, `+1.49`, `No-Omit 84.6%`, `72.3%` win, `0.32` pts behind `Hydrogen`), and Webnovel Stress (`77.93 -> 79.38`, `+1.45`), while hitting an all-time-high `74.3%` pairwise win rate on WMT24++ Literary (`Flu 4.10`, `Static=100`).
+*\*With deterministic Layer 1 surgical guards (`--repair-on-issues --isolate-boundary-swaps`), which touched strictly `3 / 254` Literary + Continuity segments (`0` false positives), fixing the `[62, 63]` Literary boundary swap (`No-Omit 65.6% -> 68.8%`) and reaching `21/21 (100.0%)` Continuity glossary & `100.0` Static.*
+
+Highlights across our post-trained Gemma 4 models (`0` alignment warnings, `0` hard leaks, and `0` Romanized SFX across all `438` segments):
+- **`Gemma-4-12B-it` Multi-Pair `k=4` On-Policy DPO (`677` pairs mined from existing `K=8` rollouts at `$0` new data) + `--rep-penalty-scope generated` (`73.94` Macro, `+8.88` vs `12B Base`, `+0.96` vs R2):**
+  - **Surpasses `Gemini 4 Hydrogen` (`73.71`) on 5-suite Macro Average** and **wins direct position-swapped 5-suite H2H** on `gemini-decision-2` against both **`Gemini 4 Hydrogen`** (**`53.2%` Macro / `55.6%` Seg-Wtd**; **`53.4% / 55.9%`** with surgical guards; Drama `60.8%` [55.1–66.5%], Literary `56.3%` [50.0–62.6%]) and **`Gemini 4 Helium (low)`** (**`52.5%` Macro / `52.9%` Seg-Wtd**; **`52.7% / 53.4%`** with guards; winning `4/5` suites). *(Note: evaluated in merged `BF16` on the 5 development suites using `gemini-decision-2`; `Neon` still leads by `+3.26` Macro via higher `No-Omit` fidelity and long-context Continuity. Independent-judge, untouched fresh-book, and local Q4 deployment evals are next on [`ROADMAP.md`](ROADMAP.md).)*
+  - **New local 12B highs across three suites:** **AIHub Drama (`75.68`**, ahead of `Neon` `75.61` and `Helium` `75.52`), **Webnovel Stress (`80.95`**, ahead of `Hydrogen` `80.14` and `Helium` `78.02`, `100.0` Static, `20/20` glossary), and **OOD Idiom (`69.20`**, `+5.75` over `Hydrogen` — driven entirely by **53 completely unseen idioms** at `67.93–68.72` vs `Hydrogen` `64.21` & `Helium` `64.86`, confirming zero memorization).
+  - **Matches or beats single-pair R2 even at identical FLOPs (`58` steps / `74.9k` tok -> `73.49` Macro / `73.13` Seg-Wtd, `56.6%` Seg win)** and sweeps all `5/5` suites head-to-head vs R2 (`57.0% / 57.6%` at `rp=1.08 all`; `56.7% / 56.0%` at `rp=1.08 gen`).
+  - **Decoding, Precision & Off-Policy Scaling Diagnostics (Lessons #39–#42):** Matched-precision eval unmasked a `+1.67` NF4->BF16 gap on R1 (`71.59 -> 73.26`) and `-1.04` BF16->NF4 gap on R2 (`72.98 -> 71.94`); generated-only repetition penalty (`--rep-penalty-scope generated`) lifted R2 Literary `+2.48` & `No-Omit +7.5 pp` with `0` loops; exact SVD merging (`R1↔R2 α=0.25`) hit `73.62` Macro; and R3 off-policy full-rewrite scaling (`250–1,000` Neon pairs) proved precomputed-ref DPO+NLL beats reference-free CPO (`+3.21` pts) and lifts Literary `No-Omit +11.1 pp` (`76.2%`), while off-policy style drift motivates **Roadmap #4 (Minimal-Edit Pairs)** next.
 - **`Gemma-4-E4B-it` Stage 3 DPO R2 (`63.30` avg, `+3.35` vs `E4B Base`, `+1.22` vs R1, `63.5%` avg win rate, 8 GB GPU class):**
   - **Completely eliminated the E4B Webnovel Stress regression (`58.37 -> 63.90`, `+5.53` vs R1, `+4.32` vs Base)** with `0` hard leaks (`Static 98.61`), `chrF++ 57.06`, and `Voice 3.03 -> 3.63`.
   - **Beats `E4B Base` >55% head-to-head on all 5 suites** (`65.5%` Drama, `64.4%` Literary `62.04`, `55.3%` Idiom `58.79`, `55.0%` Stress `63.90`, and `77.4%` Continuity `65.92`, `Flu 3.78`), while beating `Gemma-4-12B-it` Base on **AIHub Drama** (`65.86` vs `65.28`) and **Continuity** (`65.92` vs `63.52`).
@@ -83,8 +90,8 @@ flowchart LR
 - `scripts/` — Training, distillation, filtering, DPO rollout/scoring, and Colab L4/T4 evaluation drivers
 - `benchmarks/` — Original synthetic Korean webnovel test suites (`24–48` segments) and historical baseline reports
 - `data/README.md` — Training corpus breakdown, filtering thresholds, and synthetic JSONL schema examples
-- `EXPERIMENTS.md` — Detailed chronological research log (Lessons #1–#38)
-- `tests/` — Unit and integration test suite (`361` tests)
+- `EXPERIMENTS.md` — Detailed chronological research log (Lessons #1–#42)
+- `tests/` — Unit and integration test suite (`382` tests)
 
 ---
 

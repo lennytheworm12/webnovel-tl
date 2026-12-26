@@ -26,8 +26,15 @@ _FEMALE_KO_CUE_RE = re.compile(
 )
 _MALE_KO_CUE_RE = re.compile(
     r"(?:남편|아빠|아버지|아들|형님|오빠|남동생|소년|남자|아저씨|할아버지|사형|사제|왕자|사내)"
-    r"|(?:^|[\s\"“'(\[,])(?:형|그가|그는|그의)(?=$|[\s\"”'.,!?):\]])"
+    r"|(?:^|[\s\"“'(\[,])(?:형|그가|그는|그의|그도|그를|그에게)(?=$|[\s\"”'.,!?):\]])"
 )
+_EXPLICIT_MALE_KO_PRONOUN_RE = re.compile(
+    r"(?:^|[\s(\[,])(?:그는|그가|그도|그를|그에게|그의)(?=$|[\s.,!?):\]])"
+)
+_EXPLICIT_FEMALE_KO_PRONOUN_RE = re.compile(
+    r"(?:^|[\s(\[,])(?:그녀는|그녀가|그녀도|그녀를|그녀에게|그녀의|그녀)(?=$|[\s.,!?):\]])"
+)
+_TERMINAL_SENT_RE = re.compile(r"(?<!\.)[.!?](?!\.)(?:\s|[\"”'’)\]]|$)")
 _FEMALE_EN_CUE_RE = re.compile(
     r"\b(?:wife|mother|mom|mama|daughter|sister|woman|girl|lady|queen|princess|"
     r"grandmother|mistress|maiden|aunt|niece)\b",
@@ -177,6 +184,85 @@ def detect_pronoun_gender_mismatch(
             return False
         return _MALE_PRONOUN_RE.search(narration) is not None
     return False
+
+
+def detect_explicit_ko_pronoun_polarity_mismatch(raw: str, translation: str) -> bool:
+    """Flag inverted narration gender pronouns against explicit Korean 그는/그가/그도 vs 그녀."""
+    if not raw or not translation:
+        return False
+    ko_narration = _strip_quotes_and_thoughts(raw)
+    en_narration = _QUOTED_DIALOGUE_RE.sub(" ", translation)
+    has_ko_male = _EXPLICIT_MALE_KO_PRONOUN_RE.search(ko_narration) is not None
+    has_ko_female = _EXPLICIT_FEMALE_KO_PRONOUN_RE.search(ko_narration) is not None
+
+    if has_ko_male and not has_ko_female:
+        if (
+            _FEMALE_KO_CUE_RE.search(ko_narration) is not None
+            or _FEMALE_EN_CUE_RE.search(en_narration) is not None
+        ):
+            return False
+        return (
+            _FEMALE_PRONOUN_RE.search(en_narration) is not None
+            and _MALE_PRONOUN_RE.search(en_narration) is None
+        )
+    if has_ko_female and not has_ko_male:
+        if (
+            _MALE_KO_CUE_RE.search(ko_narration) is not None
+            or _MALE_EN_CUE_RE.search(en_narration) is not None
+        ):
+            return False
+        return (
+            _MALE_PRONOUN_RE.search(en_narration) is not None
+            and _FEMALE_PRONOUN_RE.search(en_narration) is None
+        )
+    return False
+
+
+def _count_terminal_sentences(text: str) -> int:
+    stripped = text.strip()
+    if not stripped:
+        return 0
+    return max(1, len(_TERMINAL_SENT_RE.findall(stripped)))
+
+
+def detect_adjacent_boundary_swaps(
+    source_paragraphs: Sequence[str],
+    candidate_paragraphs: Sequence[str],
+) -> tuple[tuple[int, int], ...]:
+    """Detect adjacent paragraph pairs where sentences likely bled across a chunk boundary."""
+    if len(source_paragraphs) != len(candidate_paragraphs):
+        raise ValueError(
+            f"source_paragraphs ({len(source_paragraphs)}) and candidate_paragraphs "
+            f"({len(candidate_paragraphs)}) length mismatch"
+        )
+    flagged: list[tuple[int, int]] = []
+    for i in range(len(source_paragraphs) - 1):
+        ko0 = (source_paragraphs[i] or "").strip()
+        ko1 = (source_paragraphs[i + 1] or "").strip()
+        en0 = (candidate_paragraphs[i] or "").strip()
+        en1 = (candidate_paragraphs[i + 1] or "").strip()
+        if len(ko0) < 25 or len(ko1) < 25 or not en0 or not en1:
+            continue
+        r0 = len(en0) / len(ko0)
+        r1 = len(en1) / len(ko1)
+        ks0, ks1 = _count_terminal_sentences(ko0), _count_terminal_sentences(ko1)
+        es0, es1 = _count_terminal_sentences(en0), _count_terminal_sentences(en1)
+        for (r_hi, ks_hi, es_hi), (r_lo, ks_lo, es_lo) in (
+            ((r0, ks0, es0), (r1, ks1, es1)),
+            ((r1, ks1, es1), (r0, ks0, es0)),
+        ):
+            if (
+                r_hi >= 3.2
+                and r_lo <= 1.35
+                and (r_hi / max(r_lo, 0.1)) >= 2.6
+                and (
+                    (es_hi >= ks_hi + 1 and es_lo < ks_lo)
+                    or (r_lo < 0.85 and r_hi >= 3.3)
+                )
+            ):
+                flagged.append((i, i + 1))
+                break
+    return tuple(flagged)
 
 
 def count_slop_phrases(translation: str) -> int:

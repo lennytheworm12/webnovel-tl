@@ -107,6 +107,27 @@ def test_build_translation_messages_includes_context_sections() -> None:
             True,
         ),
         (
+            "gemma4_channel_thought_block",
+            "<|channel>thought\nSpeakers: calm.\n<channel|>[1] Alpha.\n[2] Beta.",
+            2,
+            ("Alpha.", "Beta."),
+            False,
+        ),
+        (
+            "gemma4_preopened_channel_close",
+            "reasoning step\n<channel|>[1] Alpha.\n[2] Beta.",
+            2,
+            ("Alpha.", "Beta."),
+            False,
+        ),
+        (
+            "gemma4_unclosed_channel_thought",
+            "<|channel>thought\ncut off mid-thought",
+            2,
+            ("", ""),
+            True,
+        ),
+        (
             "multiline_continuation",
             "[1] First part\ncontinued here.\n[2] Second line.",
             2,
@@ -472,3 +493,220 @@ def test_openai_compatible_backend_thinking_payload_and_reasoning_content() -> N
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_translate_paragraphs_isolate_boundary_swaps_retranslates_only_flagged_lines() -> None:
+    ko_lines = [
+        "갑자기 총소리가 대기를 가득 채웠고 괴물은 쓰러졌다. 어둠이 모두 사라졌다. 케일이 소총을 들고 서서 숨을 쉬고 있었다.",
+        '"가장 이상한 점프였어." 케일은 거칠게 숨을 내쉬었다. 그의 눈은 검게 빛났고 기운이 감돌았다. 갑옷의 색이 돌아왔고 눈도 노란색으로 돌아왔다.',
+        "그들은 조용히 복도를 따라 걸어갔다.",
+    ]
+
+    class _SwapThenIsolateBackend:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+            self._replies = [
+                (
+                    "[1] Suddenly gunfire filled the air and the monster collapsed. The darkness vanished completely. "
+                    "Standing over the creature was Kael, his chest heaving. For some reason his eyes gleamed dark "
+                    "and a shadowy aura clung to him. Yet as he spoke, color returned to his armor and his eyes turned yellow.\n"
+                    '[2] "That was the strangest jump." Kael exhaled.\n'
+                    "[3] They walked quietly down the corridor."
+                ),
+                "[1] Suddenly gunfire filled the air and the monster collapsed. The darkness vanished. Kael stood holding his rifle, breathing heavily.",
+                '[1] "That was the strangest jump," Kael exhaled harshly. His eyes gleamed dark as an aura clung to him. Color returned to his armor and his eyes turned yellow.',
+            ]
+
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append((system_prompt, user_prompt))
+            return self._replies.pop(0)
+
+    be = _SwapThenIsolateBackend()
+    cfg = TranslateConfig(
+        max_chunk_chars=2000,
+        max_chunk_paragraphs=6,
+        rolling_tail_paragraphs=2,
+        isolate_boundary_swaps=True,
+    )
+    res = translate_paragraphs(ko_lines, be, config=cfg)
+    assert res.isolated_swap_lines == 2
+    assert res.repaired_chunks == 0
+    assert len(be.calls) == 3  # 1 chunk draft + 2 single-line isolated calls (line 3 untouched)
+    assert res.translations[2] == "They walked quietly down the corridor."
+    assert "shadowy aura" not in res.translations[0]
+    assert "eyes turned yellow" in res.translations[1]
+    # Second isolated call receives the freshly fixed first line in rolling tail
+    assert "Kael stood holding his rifle" in be.calls[2][1]
+
+
+def test_translate_paragraphs_repair_on_issues_targeted_and_monotonic() -> None:
+    glossary = (GlossaryEntry(source="서연", target="Seoyeon", notes="female protagonist"),)
+
+    class _ScriptedBackend:
+        def __init__(self, replies: list[str]) -> None:
+            self.replies = list(replies)
+            self.calls: list[tuple[str, str]] = []
+
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.calls.append((system_prompt, user_prompt))
+            return self.replies.pop(0)
+
+    # Chunk 1: clean -> 0 repair calls. Chunk 2: missing glossary 'Seoyeon' -> repaired & accepted.
+    # Chunk 3: explicit male pronoun flipped -> bad repair doesn't fix it -> rejected cleanly!
+    be = _ScriptedBackend(
+        [
+            "[1] Minho opened the wooden door calmly.",
+            "[1] Seizing the opening, she struck the enemy's wrist.",
+            "[1] Seizing the opening, Seoyeon struck the enemy's wrist.",
+            "[1] What she saw inside was unusual.",
+            "[1] What she witnessed inside was unusual.",
+        ]
+    )
+    cfg = TranslateConfig(
+        max_chunk_chars=200,
+        max_chunk_paragraphs=1,
+        rolling_tail_paragraphs=1,
+        repair_on_issues=True,
+    )
+    res = translate_paragraphs(
+        [
+            "민호가 차분히 나무 문을 열었다.",
+            "빈틈을 파고든 서연이 적의 손목을 쳐냈다.",
+            "그가 방에서 본 광경은 특이했다.",
+        ],
+        be,
+        glossary=glossary,
+        config=cfg,
+    )
+    assert len(be.calls) == 5  # 3 drafts + 2 targeted repairs (chunk 1 skipped!)
+    assert res.repaired_chunks == 1
+    assert res.translations[0] == "Minho opened the wooden door calmly."
+    assert res.translations[1] == "Seizing the opening, Seoyeon struck the enemy's wrist."
+    assert res.translations[2] == "What she saw inside was unusual."  # non-improving repair rejected
+    assert "Missing glossary target: render '서연' verbatim as 'Seoyeon'" in be.calls[2][1]
+    assert "explicit Korean pronoun" in be.calls[4][1]
+
+
+def test_translate_paragraphs_batch_mode_supports_isolation_and_repair() -> None:
+    glossary = (GlossaryEntry(source="서연", target="Seoyeon", notes="female"),)
+
+    class _BatchBackend:
+        def __init__(self) -> None:
+            self.batch_calls = 0
+            self.single_calls: list[str] = []
+
+        def complete_batch(self, prompts: Sequence[tuple[str, str]]) -> list[str]:
+            self.batch_calls += 1
+            return [
+                "[1] Clean first chunk.",
+                "[1] She stepped forward quietly.",  # missing glossary Seoyeon
+            ]
+
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.single_calls.append(user_prompt)
+            return "[1] Seoyeon stepped forward quietly."
+
+    be = _BatchBackend()
+    cfg = TranslateConfig(
+        max_chunk_chars=200,
+        max_chunk_paragraphs=1,
+        rolling_tail_paragraphs=0,
+        repair_on_issues=True,
+        isolate_boundary_swaps=True,
+    )
+    res = translate_paragraphs(
+        ["첫 문장이다.", "서연이 조용히 앞으로 나섰다."],
+        be,
+        glossary=glossary,
+        config=cfg,
+    )
+    assert be.batch_calls == 1
+    assert len(be.single_calls) == 1  # only chunk 2 repaired
+    assert res.repaired_chunks == 1
+    assert res.translations == ("Clean first chunk.", "Seoyeon stepped forward quietly.")
+
+
+def test_translate_paragraphs_bidirectional_lookahead_context() -> None:
+    class _RecordingBackend:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        def complete(self, system_prompt: str, user_prompt: str) -> str:
+            self.prompts.append(user_prompt)
+            # Extract count of [k] lines in Source Paragraphs
+            src_block = user_prompt.split("Source Paragraphs:\n", 1)[1]
+            src_block = src_block.split("\n\nUpcoming Source Context", 1)[0]
+            n = len([ln for ln in src_block.splitlines() if ln.strip()])
+            return "\n".join(f"[{i}] Line {i}." for i in range(1, n + 1))
+
+    paras = [
+        "문을 열었다.",
+        "아무 말 없이 안으로 들어왔다.",
+        "누나는 피곤해 보였다.",
+        "식탁 위에 차가운 국이 놓여 있었다.",
+        "나는 조용히 의자를 당겼다.",
+    ]
+    be = _RecordingBackend()
+    cfg = TranslateConfig(
+        max_chunk_chars=200,
+        max_chunk_paragraphs=2,
+        rolling_tail_paragraphs=2,
+        lookahead_paragraphs=2,
+    )
+    res = translate_paragraphs(paras, be, config=cfg)
+    assert res.chunk_count == 3
+    assert len(res.translations) == 5
+    # Chunk 1 translates paras[0:2] and sees paras[2:4] as read-only lookahead
+    assert "Upcoming Source Context" in be.prompts[0]
+    assert "- 누나는 피곤해 보였다." in be.prompts[0]
+    assert "- 식탁 위에 차가운 국이 놓여 있었다." in be.prompts[0]
+    # Chunk 2 translates paras[2:4] and sees paras[4:5] as read-only lookahead
+    assert "- 나는 조용히 의자를 당겼다." in be.prompts[1]
+    # Final chunk has no upcoming paragraphs -> no lookahead section
+    assert "Upcoming Source Context" not in be.prompts[2]
+
+
+def test_svd_merge_lora_pair_exact_effective_update() -> None:
+    import sys
+    from pathlib import Path
+    import torch
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from merge_lora_adapters import svd_merge_lora_pair
+
+    torch.manual_seed(7)
+    d_out, d_in, r = 64, 48, 8
+    a1 = torch.randn(r, d_in)
+    b1 = torch.randn(d_out, r)
+    # R2 initialized near R1 + low-rank perturbation so sum has rank <= 2r
+    a2 = a1 + 0.1 * torch.randn(r, d_in)
+    b2 = b1 + 0.1 * torch.randn(d_out, r)
+    scale = 2.0
+
+    # At alpha=0 and alpha=1, reconstruction must be exact (rel_err ~ 0)
+    am0, bm0, err0 = svd_merge_lora_pair(
+        a1, b1, a2, b2, alpha=0.0, scale1=scale, scale2=scale, out_rank=r, out_scale=scale
+    )
+    assert err0 < 1e-5
+    assert torch.allclose(scale * (bm0 @ am0), scale * (b1 @ a1), atol=1e-4)
+
+    am1, bm1, err1 = svd_merge_lora_pair(
+        a1, b1, a2, b2, alpha=1.0, scale1=scale, scale2=scale, out_rank=r, out_scale=scale
+    )
+    assert err1 < 1e-5
+    assert torch.allclose(scale * (bm1 @ am1), scale * (b2 @ a2), atol=1e-4)
+
+    # At alpha=0.5, rank-r SVD achieves optimal Eckart-Young error vs true linear blend
+    target = 0.5 * scale * (b1 @ a1) + 0.5 * scale * (b2 @ a2)
+    am_mid, bm_mid, err_mid = svd_merge_lora_pair(
+        a1, b1, a2, b2, alpha=0.5, scale1=scale, scale2=scale, out_rank=r, out_scale=scale
+    )
+    approx = scale * (bm_mid @ am_mid)
+    actual_rel = float(torch.linalg.norm(target - approx) / torch.linalg.norm(target))
+    assert abs(actual_rel - err_mid) < 1e-4
+    # Must beat naive parameter averaging of (A, B) when R1 & R2 differ
+    naive = scale * ((0.5 * b1 + 0.5 * b2) @ (0.5 * a1 + 0.5 * a2))
+    naive_rel = float(torch.linalg.norm(target - naive) / torch.linalg.norm(target))
+    assert actual_rel <= naive_rel + 1e-5

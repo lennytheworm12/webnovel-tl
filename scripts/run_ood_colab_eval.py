@@ -26,6 +26,7 @@ for _cand_dir in (
         sys.path.insert(0, str(_cand_dir))
 
 from colab_model_utils import (  # noqa: E402
+    _build_thinking_close_ids,
     _choose_inference_plan,
     _estimate_model_params_billions,
     _format_eos_token_ids,
@@ -130,10 +131,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", default="/content/ood_out")
     parser.add_argument("--max-new-tokens", type=int, default=1024)
     parser.add_argument("--repetition-penalty", type=float, default=1.08)
+    parser.add_argument(
+        "--rep-penalty-scope",
+        choices=["all", "generated"],
+        default="all",
+        help="Apply repetition penalty to all tokens (HF default) or generated completion tokens only.",
+    )
+    parser.add_argument(
+        "--lookahead-paragraphs",
+        type=int,
+        default=0,
+        help="Optional number of read-only upcoming source paragraphs for bidirectional pronoun disambiguation.",
+    )
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--concise-thinking", action="store_true")
     parser.add_argument("--think-budget-tokens", type=int, default=0)
     parser.add_argument("--enable-refine", action="store_true")
+    parser.add_argument("--repair-on-issues", action="store_true")
+    parser.add_argument("--isolate-boundary-swaps", action="store_true")
     parser.add_argument("--refine-thinking", action="store_true")
     parser.add_argument("--refine-think-budget-tokens", type=int, default=0)
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -172,9 +187,38 @@ def main(argv: list[str] | None = None) -> int:
 
     import torch
     import transformers
-    from transformers import AutoTokenizer
+    from transformers import AutoTokenizer, LogitsProcessor, LogitsProcessorList
 
     from webnovel_tl import TranslateConfig, dump_jsonl, load_jsonl, translate_document
+
+    class _GeneratedOnlyRepetitionPenalty(LogitsProcessor):
+        """Apply repetition penalty strictly to generated tokens (idx >= prompt_len), sparing prompt glossary/tail."""
+
+        def __init__(self, penalty: float, prompt_len: int) -> None:
+            if penalty <= 0.0:
+                raise ValueError(f"penalty must be > 0, got {penalty}")
+            self.penalty = float(penalty)
+            self.prompt_len = max(0, int(prompt_len))
+
+        def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+            if self.penalty == 1.0 or input_ids.shape[1] <= self.prompt_len:
+                return scores
+            gen_ids = input_ids[:, self.prompt_len :]
+            score = torch.gather(scores, 1, gen_ids)
+            score = torch.where(score < 0, score * self.penalty, score / self.penalty)
+            return scores.scatter(1, gen_ids, score)
+
+    def _build_rep_penalty_kwargs(prompt_len: int) -> dict[str, Any]:
+        if args.repetition_penalty == 1.0:
+            return {"repetition_penalty": 1.0}
+        if args.rep_penalty_scope == "generated":
+            return {
+                "repetition_penalty": 1.0,
+                "logits_processor": LogitsProcessorList(
+                    [_GeneratedOnlyRepetitionPenalty(args.repetition_penalty, prompt_len)]
+                ),
+            }
+        return {"repetition_penalty": args.repetition_penalty}
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required")
@@ -306,9 +350,9 @@ def main(argv: list[str] | None = None) -> int:
                 batch_width = batch_inputs["input_ids"].shape[1]
                 gen_kwargs: dict[str, Any] = {
                     "max_new_tokens": args.max_new_tokens,
-                    "repetition_penalty": args.repetition_penalty,
                     "pad_token_id": pad_id,
                     "do_sample": False,
+                    **_build_rep_penalty_kwargs(batch_width),
                 }
                 if eos_stop is not None:
                     gen_kwargs["eos_token_id"] = eos_stop
@@ -348,8 +392,8 @@ def main(argv: list[str] | None = None) -> int:
                     "temperature": args.temperature,
                     "top_p": args.top_p,
                     "top_k": args.top_k,
-                    "repetition_penalty": args.repetition_penalty,
                     "pad_token_id": pad_id,
+                    **_build_rep_penalty_kwargs(prompt_len),
                 }
                 with torch.no_grad():
                     out1 = model.generate(
@@ -368,13 +412,7 @@ def main(argv: list[str] | None = None) -> int:
                     forced_close = True
                     while think_ids and think_ids[-1] in eos_id_set and think_ids[-1] != think_end_id:
                         think_ids.pop()
-                    close_ids = (
-                        ([think_end_id] if think_end_id is not None else [])
-                        + tokenizer.encode(
-                            "\n\n" if think_end_id is not None else "\n</think>\n\n",
-                            add_special_tokens=False,
-                        )
-                    )
+                    close_ids = _build_thinking_close_ids(tokenizer, think_end_id)
                     prefix_ids = torch.cat(
                         [
                             inputs["input_ids"][0],
@@ -415,8 +453,8 @@ def main(argv: list[str] | None = None) -> int:
 
             gen_kwargs: dict[str, Any] = {
                 "max_new_tokens": args.max_new_tokens,
-                "repetition_penalty": args.repetition_penalty,
                 "pad_token_id": pad_id,
+                **_build_rep_penalty_kwargs(prompt_len),
             }
             if self.enable_thinking:
                 gen_kwargs.update(
@@ -487,6 +525,9 @@ def main(argv: list[str] | None = None) -> int:
             concise_thinking_hint=draft_concise,
             enable_refine=bool(args.enable_refine),
             refine_concise_thinking_hint=refine_concise,
+            repair_on_issues=bool(args.repair_on_issues),
+            isolate_boundary_swaps=bool(args.isolate_boundary_swaps),
+            lookahead_paragraphs=max(0, int(args.lookahead_paragraphs)),
         )
         backend.reset_stats()
         if refine_backend is not None:
@@ -500,7 +541,9 @@ def main(argv: list[str] | None = None) -> int:
         _log_think_summary(f"{doc.case_id} [draft]", case_think_stats)
         _log_think_summary(f"{doc.case_id} [refine]", refine_think_stats)
         print(
-            f"  -> wrote {out_path.name} in {time.perf_counter() - t0:.1f}s (warnings={len(tl_res.warnings)})",
+            f"  -> wrote {out_path.name} in {time.perf_counter() - t0:.1f}s "
+            f"(warnings={len(tl_res.warnings)}, repaired_chunks={tl_res.repaired_chunks}, "
+            f"isolated_swap_lines={tl_res.isolated_swap_lines})",
             flush=True,
         )
         return 0
@@ -539,6 +582,9 @@ def main(argv: list[str] | None = None) -> int:
             concise_thinking_hint=draft_concise,
             enable_refine=bool(args.enable_refine),
             refine_concise_thinking_hint=refine_concise,
+            repair_on_issues=bool(args.repair_on_issues),
+            isolate_boundary_swaps=bool(args.isolate_boundary_swaps),
+            lookahead_paragraphs=max(0, int(args.lookahead_paragraphs)),
         )
         backend.reset_stats()
         if refine_backend is not None:
@@ -551,7 +597,9 @@ def main(argv: list[str] | None = None) -> int:
         _log_think_summary(f"{case_id} [draft]", case_think_stats)
         _log_think_summary(f"{case_id} [refine]", refine_think_stats)
         print(
-            f"  -> wrote {out_path.name} in {time.perf_counter() - t0:.1f}s (warnings={len(tl_res.warnings)})",
+            f"  -> wrote {out_path.name} in {time.perf_counter() - t0:.1f}s "
+            f"(warnings={len(tl_res.warnings)}, repaired_chunks={tl_res.repaired_chunks}, "
+            f"isolated_swap_lines={tl_res.isolated_swap_lines})",
             flush=True,
         )
 

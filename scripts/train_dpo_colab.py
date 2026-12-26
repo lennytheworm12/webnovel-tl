@@ -29,6 +29,8 @@ for _cand_dir in (
 
 from colab_model_utils import (  # noqa: E402
     DEFAULT_LORA_TARGET_MODULES,
+    _apply_chat_template,
+    _build_chat_prompt_and_full,
     _load_4bit_model,
     _needs_transformers_install,
     _normalize_token_ids,
@@ -104,19 +106,12 @@ def _apply_chat(
     *,
     enable_thinking: bool = False,
 ) -> str:
-    try:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=add_gen,
-            enable_thinking=enable_thinking,
-        )
-    except TypeError:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=add_gen,
-        )
+    return _apply_chat_template(
+        tokenizer,
+        messages,
+        add_generation_prompt=add_gen,
+        enable_thinking=enable_thinking,
+    )
 
 
 def _format_chat_pair(
@@ -124,22 +119,16 @@ def _format_chat_pair(
     prompt_msgs: list[dict[str, str]],
     target_text: str,
     *,
+    reasoning: str = "",
     enable_thinking: bool,
-) -> tuple[str, str]:
-    prompt_text = _apply_chat(tokenizer, prompt_msgs, add_gen=True, enable_thinking=enable_thinking)
-    full_msgs = [*prompt_msgs, {"role": "assistant", "content": target_text}]
-    full_text = _apply_chat(tokenizer, full_msgs, add_gen=False, enable_thinking=enable_thinking)
-    if prompt_text.endswith("<think>\n") and target_text.startswith("<think>\n"):
-        dup_prefix = prompt_text + "<think>\n"
-        if full_text.startswith(dup_prefix):
-            full_text = prompt_text + full_text[len(dup_prefix) :]
-    if not full_text.startswith(prompt_text):
-        if prompt_text.endswith("<think>\n") and target_text.startswith("<think>\n"):
-            suffix = target_text[len("<think>\n") :]
-        else:
-            suffix = target_text
-        full_text = prompt_text + suffix + (getattr(tokenizer, "eos_token", None) or "")
-    return prompt_text, full_text
+) -> tuple[str, str, str]:
+    return _build_chat_prompt_and_full(
+        tokenizer,
+        prompt_msgs,
+        target_text,
+        reasoning=reasoning,
+        enable_thinking=enable_thinking,
+    )
 
 
 def _build_dpo_training_texts(
@@ -148,29 +137,34 @@ def _build_dpo_training_texts(
     *,
     thinking_mode: bool,
 ) -> tuple[str, str, str]:
-    """Build (prompt_text, chosen_full_text, rejected_full_text) for DPO."""
-    from webnovel_tl.dataset import format_thinking_assistant_target
-
+    """Build model-native (prompt_text, chosen_full_text, rejected_full_text) for DPO/CPO."""
+    chosen_reason = ""
+    rejected_reason = ""
     if thinking_mode:
-        if not getattr(pair, "chosen_reasoning", "").strip():
+        chosen_reason = getattr(pair, "chosen_reasoning", "").strip()
+        rejected_reason = getattr(pair, "rejected_reasoning", "").strip()
+        if not chosen_reason:
             raise ValueError(
                 f"PreferencePair {pair.case_id}#c{pair.chunk_index} missing chosen_reasoning for thinking DPO"
             )
-        chosen_target = format_thinking_assistant_target(pair.chosen_reasoning, pair.chosen)
-        rejected_target = format_thinking_assistant_target(pair.rejected_reasoning, pair.rejected)
-    else:
-        chosen_target = pair.chosen
-        rejected_target = pair.rejected
 
     prompt_msgs = [
         {"role": "system", "content": pair.system_prompt},
         {"role": "user", "content": pair.user_prompt},
     ]
-    prompt_text, chosen_full = _format_chat_pair(
-        tokenizer, prompt_msgs, chosen_target, enable_thinking=thinking_mode
+    prompt_text, chosen_full, _ = _format_chat_pair(
+        tokenizer,
+        prompt_msgs,
+        pair.chosen,
+        reasoning=chosen_reason,
+        enable_thinking=thinking_mode,
     )
-    _, rejected_full = _format_chat_pair(
-        tokenizer, prompt_msgs, rejected_target, enable_thinking=thinking_mode
+    _, rejected_full, _ = _format_chat_pair(
+        tokenizer,
+        prompt_msgs,
+        pair.rejected,
+        reasoning=rejected_reason,
+        enable_thinking=thinking_mode,
     )
     return prompt_text, chosen_full, rejected_full
 
@@ -182,21 +176,45 @@ def _encode_dpo_pair(
     thinking_mode: bool,
 ) -> dict[str, Any]:
     """Encode (chosen, rejected) token IDs plus loss_start_len (answer-only if mask_think_loss)."""
-    prompt_text, chosen_full, rejected_full = _build_dpo_training_texts(
-        tokenizer, pair, thinking_mode=thinking_mode
+    chosen_reason = getattr(pair, "chosen_reasoning", "").strip() if thinking_mode else ""
+    rejected_reason = getattr(pair, "rejected_reasoning", "").strip() if thinking_mode else ""
+    if thinking_mode and not chosen_reason:
+        raise ValueError(
+            f"PreferencePair {pair.case_id}#c{pair.chunk_index} missing chosen_reasoning for thinking DPO"
+        )
+    prompt_msgs = [
+        {"role": "system", "content": pair.system_prompt},
+        {"role": "user", "content": pair.user_prompt},
+    ]
+    prompt_text, chosen_full, chosen_think_prefix = _format_chat_pair(
+        tokenizer,
+        prompt_msgs,
+        pair.chosen,
+        reasoning=chosen_reason,
+        enable_thinking=thinking_mode,
+    )
+    _, rejected_full, rejected_think_prefix = _format_chat_pair(
+        tokenizer,
+        prompt_msgs,
+        pair.rejected,
+        reasoning=rejected_reason,
+        enable_thinking=thinking_mode,
     )
     mask_think = bool(thinking_mode and getattr(pair, "mask_think_loss", False))
     add_special = _should_add_special_tokens(
         prompt_text, getattr(tokenizer, "bos_token", None)
     )
     if mask_think:
-        if pair.chosen_reasoning != pair.rejected_reasoning or not pair.chosen_reasoning.strip():
+        if pair.chosen_reasoning != pair.rejected_reasoning or not chosen_reason:
             raise ValueError(
                 f"PreferencePair {pair.case_id}#c{pair.chunk_index} has invalid shared reasoning for mask_think_loss"
             )
-        open_think = "" if prompt_text.endswith("<think>\n") else "<think>\n"
-        think_prefix_str = f"{prompt_text}{open_think}{pair.chosen_reasoning.strip()}\n</think>\n\n"
-        if not chosen_full.startswith(think_prefix_str) or not rejected_full.startswith(think_prefix_str):
+        think_prefix_str = chosen_think_prefix
+        if (
+            think_prefix_str != rejected_think_prefix
+            or not chosen_full.startswith(think_prefix_str)
+            or not rejected_full.startswith(think_prefix_str)
+        ):
             raise ValueError(
                 f"PreferencePair {pair.case_id}#c{pair.chunk_index} formatted targets missing shared think prefix"
             )
@@ -226,6 +244,22 @@ def _encode_dpo_pair(
 
 
 VALID_LOSS_TYPES: frozenset[str] = frozenset({"dpo", "cpo"})
+
+
+def parse_pair_milestones(raw: str) -> tuple[int, ...]:
+    """Parse a comma-separated list of positive cumulative pair counts for scaling-curve checkpoints."""
+    if not raw or not raw.strip():
+        return ()
+    out: set[int] = set()
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        val = int(tok)
+        if val <= 0:
+            raise ValueError(f"--save-pair-milestones entries must be > 0, got {val}")
+        out.add(val)
+    return tuple(sorted(out))
 
 
 def compute_dpo_loss(
@@ -348,6 +382,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lora-r", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=None, help="Defaults to 2 * --lora-r when omitted.")
     parser.add_argument("--max-seq-len", type=int, default=2560)
+    parser.add_argument(
+        "--max-pairs",
+        type=int,
+        default=0,
+        help="Optional cap on usable training pairs (0 = use all; deterministic seeded slice).",
+    )
+    parser.add_argument(
+        "--max-train-tokens",
+        type=int,
+        default=0,
+        help="Optional cap on cumulative completion tokens (chosen+rejected) trained for token-matched ablations (0 = unlimited).",
+    )
+    parser.add_argument(
+        "--save-pair-milestones",
+        default="",
+        help="Optional comma-separated cumulative pair counts (e.g. '250,500,1000,1500,2000') to snapshot scaling-curve adapters.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--revision", default=None)
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -414,6 +465,8 @@ def main(argv: list[str] | None = None) -> int:
             full_thinking_count += 1
         encoded_pairs.append(
             {
+                "prompt_key": f"{pair.case_id}#{pair.chunk_index}",
+                "sample_weight": float(getattr(pair, "sample_weight", 1.0)),
                 "loss_start_len": enc["loss_start_len"],
                 "mask_think_loss": enc["mask_think_loss"],
                 "chosen_ids": chosen_ids,
@@ -423,10 +476,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if not encoded_pairs:
         raise RuntimeError("All DPO pairs exceeded --max-seq-len")
+    milestones = parse_pair_milestones(args.save_pair_milestones)
+    if args.max_pairs > 0 and len(encoded_pairs) > args.max_pairs:
+        cap_rng = random.Random(args.seed)
+        cap_rng.shuffle(encoded_pairs)
+        encoded_pairs = encoded_pairs[: args.max_pairs]
     print(
         f"[dpo-data] Usable pairs={len(encoded_pairs)} "
         f"(answer_masked={answer_masked_count}, full_thinking={full_thinking_count}, "
-        f"skipped_truncated={skipped_truncated})",
+        f"skipped_truncated={skipped_truncated}, milestones={list(milestones)})",
         flush=True,
     )
 
@@ -536,14 +594,25 @@ def main(argv: list[str] | None = None) -> int:
     step_logs: list[dict[str, float]] = []
     micro_step = 0
     opt_step = 0
+    train_completion_tokens = 0
+    accum_count = 0
+    stop_early = False
+    saved_milestones: list[dict[str, Any]] = []
+    pending_milestones = [m for m in milestones if m < total_examples]
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     for epoch in range(args.epochs):
+        if stop_early:
+            break
         order = list(encoded_pairs)
         rng.shuffle(order)
         for item in order:
             c_t = torch.tensor([item["chosen_ids"]], device=model.device, dtype=torch.long)
             r_t = torch.tensor([item["rejected_ids"]], device=model.device, dtype=torch.long)
             l_start = item["loss_start_len"]
+            c_comp_tok = max(1, len(item["chosen_ids"]) - l_start)
+            r_comp_tok = max(1, len(item["rejected_ids"]) - l_start)
 
             pi_c = _sequence_logprob(model, c_t, l_start)
             pi_r = _sequence_logprob(model, r_t, l_start)
@@ -554,33 +623,69 @@ def main(argv: list[str] | None = None) -> int:
                 item["ref_rejected_logp"],
                 beta=args.beta,
                 nll_weight=args.nll_weight,
-                chosen_token_count=max(1, len(item["chosen_ids"]) - l_start),
-                rejected_token_count=max(1, len(item["rejected_ids"]) - l_start),
+                chosen_token_count=c_comp_tok,
+                rejected_token_count=r_comp_tok,
                 loss_type=args.loss_type,
             )
-            (loss / max(1, args.grad_accum)).backward()
+            sample_w = float(item.get("sample_weight", 1.0))
+            (loss * sample_w / max(1, args.grad_accum)).backward()
             step_logs.append(m)
             micro_step += 1
+            accum_count += 1
+            train_completion_tokens += c_comp_tok + r_comp_tok
 
-            if micro_step % args.grad_accum == 0 or micro_step == total_examples:
+            hit_token_cap = bool(args.max_train_tokens > 0 and train_completion_tokens >= args.max_train_tokens)
+            hit_milestone = bool(pending_milestones and micro_step >= pending_milestones[0])
+            if accum_count >= args.grad_accum or micro_step == total_examples or hit_milestone or hit_token_cap:
                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
+                accum_count = 0
                 opt_step += 1
-                if opt_step % 5 == 0 or opt_step == total_opt_steps:
+                if opt_step % 5 == 0 or opt_step == total_opt_steps or hit_milestone or hit_token_cap:
                     recent = step_logs[-min(len(step_logs), args.grad_accum * 5) :]
                     mean_loss = sum(x["loss"] for x in recent) / len(recent)
                     mean_margin = sum(x["reward_margin"] for x in recent) / len(recent)
                     mean_acc = sum(x["accuracy"] for x in recent) / len(recent)
                     print(
-                        f"[dpo step {opt_step}/{total_opt_steps} ep={epoch + 1}] "
+                        f"[dpo step {opt_step}/{total_opt_steps} ep={epoch + 1} pairs={micro_step} tok={train_completion_tokens}] "
                         f"loss={mean_loss:.4f} margin={mean_margin:+.4f} acc={mean_acc * 100:.1f}%",
                         flush=True,
                     )
+                while pending_milestones and micro_step >= pending_milestones[0]:
+                    ms_val = pending_milestones.pop(0)
+                    ms_dir = out_dir / "milestones" / f"pairs_{ms_val}"
+                    ms_dir.mkdir(parents=True, exist_ok=True)
+                    model.save_pretrained(str(ms_dir))
+                    tokenizer.save_pretrained(str(ms_dir))
+                    recent = step_logs[-min(len(step_logs), args.grad_accum * 5) :]
+                    ms_rec = {
+                        "pairs_seen": micro_step,
+                        "milestone": ms_val,
+                        "optimizer_steps": opt_step,
+                        "train_completion_tokens": train_completion_tokens,
+                        "elapsed_s": round(time.perf_counter() - t0, 2),
+                        "recent_mean_loss": round(sum(x["loss"] for x in recent) / len(recent), 4),
+                        "recent_mean_margin": round(sum(x["reward_margin"] for x in recent) / len(recent), 4),
+                        "recent_mean_acc": round(sum(x["accuracy"] for x in recent) / len(recent), 4),
+                        "adapter_dir": str(ms_dir),
+                    }
+                    (ms_dir / "milestone_summary.json").write_text(
+                        json.dumps(ms_rec, indent=2), encoding="utf-8"
+                    )
+                    saved_milestones.append(ms_rec)
+                    print(f"[dpo-milestone] Saved scaling checkpoint -> {ms_dir}", flush=True)
+            if hit_token_cap:
+                print(
+                    f"[dpo] Reached --max-train-tokens={args.max_train_tokens} "
+                    f"(seen={train_completion_tokens}, pairs={micro_step}); stopping cleanly.",
+                    flush=True,
+                )
+                stop_early = True
+                break
 
     train_seconds = round(time.perf_counter() - t0, 2)
-    out_dir = Path(args.output_dir)
     adapter_dir = out_dir / "adapter"
     out_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(adapter_dir))
@@ -601,6 +706,10 @@ def main(argv: list[str] | None = None) -> int:
         "lr": args.lr,
         "epochs": args.epochs,
         "usable_pairs": len(encoded_pairs),
+        "unique_prompts": len({item["prompt_key"] for item in encoded_pairs}),
+        "pairs_trained": micro_step,
+        "train_completion_tokens": train_completion_tokens,
+        "max_train_tokens": args.max_train_tokens,
         "answer_masked_pairs": answer_masked_count,
         "full_thinking_pairs": full_thinking_count,
         "skipped_truncated": skipped_truncated,
@@ -609,6 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         "final_mean_loss": round(sum(x["loss"] for x in step_logs[-args.grad_accum :]) / max(1, len(step_logs[-args.grad_accum :])), 4),
         "final_mean_margin": round(sum(x["reward_margin"] for x in step_logs[-args.grad_accum :]) / max(1, len(step_logs[-args.grad_accum :])), 4),
         "final_mean_acc": round(sum(x["accuracy"] for x in step_logs[-args.grad_accum :]) / max(1, len(step_logs[-args.grad_accum :])), 4),
+        "saved_milestones": saved_milestones,
     }
     (out_dir / "dpo_train_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"

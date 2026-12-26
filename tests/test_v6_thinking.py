@@ -281,3 +281,168 @@ def test_gemini_bench_transient_timeout_detection() -> None:
     assert mod._is_transient_error(RuntimeError("Request timed out.")) is True
     assert mod._is_transient_error(TimeoutError("read operation timed out")) is True
     assert mod._is_transient_error(RuntimeError("403 payment_required")) is False
+
+
+class _FakeGemma4Tokenizer:
+    """Mimics google/gemma-4-12B-it canonical chat_template.jinja + special token table."""
+
+    bos_token = "<bos>"
+    eos_token = "<eos>"
+    eoc_token = "<channel|>"
+    unk_token_id = 3
+    all_special_tokens = ("<bos>", "<eos>", "<turn|>", "<|turn>", "<|think|>", "<|channel>", "<channel|>")
+
+    _SPECIAL_IDS = {
+        "<eos>": 10001,
+        "<bos>": 10002,
+        "<|think|>": 10098,
+        "<|channel>": 10100,
+        "<channel|>": 10101,
+        "<|turn>": 10105,
+        "<turn|>": 10106,
+    }
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return self._SPECIAL_IDS.get(token, self.unk_token_id)
+
+    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+        return [ord(ch) for ch in text]
+
+    def __call__(self, text: str, *, add_special_tokens: bool = False) -> dict[str, list[int]]:
+        return {"input_ids": [ord(ch) for ch in text]}
+
+    def decode(self, ids: list[int], *, skip_special_tokens: bool = True) -> str:
+        rev = {v: k for k, v in self._SPECIAL_IDS.items()}
+        out: list[str] = []
+        for tok_id in ids:
+            if tok_id in rev:
+                if not skip_special_tokens:
+                    out.append(rev[tok_id])
+            else:
+                out.append(chr(tok_id))
+        return "".join(out)
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+        enable_thinking: bool = False,
+    ) -> str:
+        assert tokenize is False
+        parts = ["<bos>"]
+        idx = 0
+        if enable_thinking or (messages and messages[0]["role"] == "system"):
+            parts.append("<|turn>system\n")
+            if enable_thinking:
+                parts.append("<|think|>\n")
+            if messages and messages[0]["role"] == "system":
+                parts.append(messages[0]["content"].strip())
+                idx = 1
+            parts.append("<turn|>\n")
+
+        for msg in messages[idx:]:
+            role = "model" if msg["role"] == "assistant" else msg["role"]
+            parts.append(f"<|turn>{role}\n")
+            reasoning = msg.get("reasoning") or msg.get("reasoning_content")
+            if reasoning:
+                parts.append(f"<|channel>thought\n{reasoning}\n<channel|>")
+            content = msg.get("content", "")
+            if role == "model":
+                # Mirrors Gemma 4 strip_thinking(message['content'])
+                stripped = []
+                for chunk in content.split("<channel|>"):
+                    stripped.append(chunk.split("<|channel>")[0] if "<|channel>" in chunk else chunk)
+                content = "".join(stripped).strip()
+            parts.append(content)
+            parts.append("<turn|>\n")
+
+        if add_generation_prompt:
+            parts.append("<|turn>model\n")
+            if not enable_thinking:
+                parts.append("<|channel>thought\n<channel|>")
+        return "".join(parts)
+
+
+def test_gemma4_native_chat_template_non_thinking_and_thinking() -> None:
+    from webnovel_tl.rl_env import PreferencePair
+
+    sft_mod = _load_script("train_qlora_colab.py")
+    dpo_mod = _load_script("train_dpo_colab.py")
+    roll_mod = _load_script("generate_dpo_rollouts_colab.py")
+    utils_mod = _load_script("colab_model_utils.py")
+
+    tok = _FakeGemma4Tokenizer()
+    assert utils_mod._detect_thinking_style(tok) == "gemma_channel"
+    think_end_id = utils_mod._resolve_think_end_token_id(tok)
+    assert think_end_id == 10101
+    # Gemma 4 forced close appends \n<channel|> (no trailing \n\n)
+    assert utils_mod._build_thinking_close_ids(tok, think_end_id) == [ord("\n"), 10101]
+
+    # 1. Non-thinking SFT: keeps <|channel>thought\n<channel|> stub AND native <turn|> terminator (not <eos>)
+    plain_ex = SFTExample(
+        example_id="g4_plain",
+        source="seed",
+        system_prompt="SYS",
+        user_prompt="USR",
+        assistant_response="[1] Hello.",
+        paragraph_count=1,
+        active_glossary_count=0,
+    )
+    p_off, f_off = sft_mod._build_training_texts(tok, plain_ex, thinking_mode=False)
+    assert p_off == "<bos><|turn>system\nSYS<turn|>\n<|turn>user\nUSR<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+    assert f_off == p_off + "[1] Hello.<turn|>"
+    assert "<eos>" not in f_off
+    assert "<think>" not in f_off
+
+    # 2. Thinking SFT: native <|think|> + <|channel>thought\n...\n<channel|> (zero Qwen <think> tags!)
+    think_ex = SFTExample(
+        example_id="g4_think",
+        source="distill",
+        system_prompt="SYS",
+        user_prompt="USR",
+        assistant_response="[1] Hello.",
+        paragraph_count=1,
+        active_glossary_count=0,
+        reasoning="Speakers: calm greeting.",
+    )
+    p_on, f_on = sft_mod._build_training_texts(tok, think_ex, thinking_mode=True)
+    assert p_on == "<bos><|turn>system\n<|think|>\nSYS<turn|>\n<|turn>user\nUSR<turn|>\n<|turn>model\n"
+    assert f_on == p_on + "<|channel>thought\nSpeakers: calm greeting.\n<channel|>[1] Hello.<turn|>\n"
+    assert "<think>" not in f_on
+    assert "</think>" not in f_on
+
+    # 3. DPO (non-thinking + thinking + mask_think_loss) on Gemma 4
+    pair = PreferencePair(
+        case_id="g4_dpo",
+        chunk_index=0,
+        system_prompt="SYS",
+        user_prompt="USR",
+        chosen="[1] Good.",
+        rejected="[1] Bad.",
+        chosen_reward=88.0,
+        rejected_reward=62.0,
+        rejected_violations=(),
+        chosen_reasoning="Shared plan.",
+        rejected_reasoning="Shared plan.",
+        thinking_mode=True,
+        mask_think_loss=True,
+    )
+    p_dpo_off, c_dpo_off, r_dpo_off = dpo_mod._build_dpo_training_texts(tok, pair, thinking_mode=False)
+    assert c_dpo_off == p_dpo_off + "[1] Good.<turn|>"
+    assert r_dpo_off == p_dpo_off + "[1] Bad.<turn|>"
+    assert "<eos>" not in c_dpo_off
+
+    enc_masked = dpo_mod._encode_dpo_pair(tok, pair, thinking_mode=True)
+    start = enc_masked["loss_start_len"]
+    expected_prefix = p_on + "<|channel>thought\nShared plan.\n<channel|>"
+    assert start == len(expected_prefix)
+    assert "".join(chr(x) for x in enc_masked["chosen_ids"][start:]).startswith("[1] Good.<turn|>")
+    assert "".join(chr(x) for x in enc_masked["rejected_ids"][start:]).startswith("[1] Bad.<turn|>")
+
+    # 4. Rollout reasoning decoder strips Gemma 4 <|channel>thought\n prefix without eating content
+    phase1_ids = [10100] + [ord(c) for c in "thought\nCheck pronouns."]
+    assert roll_mod._decode_reasoning_ids(tok, phase1_ids) == "Check pronouns."
+    plain_ids = [ord(c) for c in "thought about pronouns."]
+    assert roll_mod._decode_reasoning_ids(tok, plain_ids) == "thought about pronouns."

@@ -51,7 +51,7 @@ _STAGE_CUE_KO_RE = re.compile(
     r"[\(\[](?:박수|웃음|음악|환호|박수\s*소리|노래|한숨)[\)\]]"
 )
 _WS_RE = re.compile(r"\s+")
-_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"</?think>|<\|?channel\|?>|<\|think\|>", re.IGNORECASE)
 MAX_REASONING_CHARS = 2500
 
 
@@ -94,12 +94,21 @@ class SFTExample:
     reasoning: str = ""
 
 
-def format_thinking_assistant_target(reasoning: str, assistant_response: str) -> str:
-    """Wrap optional reasoning inside <think>...</think> before numbered assistant output."""
+def format_thinking_assistant_target(
+    reasoning: str,
+    assistant_response: str,
+    *,
+    style: str = "xml_think",
+) -> str:
+    """Wrap optional reasoning in model-native thinking delimiters before numbered output."""
     cleaned = reasoning.strip()
     if not cleaned:
         return assistant_response
-    return f"<think>\n{cleaned}\n</think>\n\n{assistant_response}"
+    if style == "xml_think":
+        return f"<think>\n{cleaned}\n</think>\n\n{assistant_response}"
+    if style == "gemma_channel":
+        return f"<|channel>thought\n{cleaned}\n<channel|>{assistant_response}"
+    raise ValueError(f"Unsupported thinking style {style!r}; expected 'xml_think' or 'gemma_channel'")
 
 
 class SFTVerificationError(ValueError):

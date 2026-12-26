@@ -13,7 +13,9 @@ from webnovel_tl.readability import (
     compute_sentence_length_cv,
     count_repetitive_openings,
     count_slop_phrases,
+    detect_adjacent_boundary_swaps,
     detect_elder_honorific_downgrade,
+    detect_explicit_ko_pronoun_polarity_mismatch,
     detect_length_ratio_outlier,
     detect_pronoun_gender_mismatch,
     detect_romanized_sfx,
@@ -329,3 +331,82 @@ def test_public_human_benchmarks_have_zero_new_gate_false_positives() -> None:
             gates = check_hard_gates(ctx, chunk_humans)
             assert "elder_honorific_downgrade" not in gates.violations, (fname, ctx.chunk_index)
             assert "unexpected_first_person_shift" not in gates.violations, (fname, ctx.chunk_index)
+        ko_all = [s.raw for s in doc.segments]
+        en_all = [s.human or "" for s in doc.segments]
+        assert detect_adjacent_boundary_swaps(ko_all, en_all) == (), fname
+        assert all(
+            not detect_explicit_ko_pronoun_polarity_mismatch(k, e) for k, e in zip(ko_all, en_all)
+        ), fname
+
+
+@pytest.mark.parametrize(
+    ("name", "raw", "translation", "expected"),
+    [
+        (
+            "catches_male_ko_rendered_as_she",
+            "그가 방에서 본 광경은 보통 사람들의 기준으로는 특이했다.",
+            "What she saw in the room was unusual by ordinary standards.",
+            True,
+        ),
+        (
+            "catches_male_geudo_rendered_as_her",
+            "그도 놀라며 뒤로 한 걸음 물러섰다.",
+            "Stunned, she took a step back.",
+            True,
+        ),
+        (
+            "catches_female_ko_rendered_as_he",
+            "그녀는 조용히 검을 내려놓고 한숨을 내쉬었다.",
+            "He quietly set the sword down and let out a sigh.",
+            True,
+        ),
+        (
+            "ignores_determiner_geu_before_noun",
+            "그 능력은 너무 위험해서 그녀는 사용하지 않았다.",
+            "That ability was so dangerous that she never used it.",
+            False,
+        ),
+        (
+            "ignores_quoted_dialogue_opposite_gender",
+            '"그는 절대 물러서지 않을 거야." 서연이 중얼거렸다.',
+            '"He will never back down," she muttered softly.',
+            False,
+        ),
+        (
+            "allows_mixed_gender_paragraph",
+            "그는 소녀의 손을 잡고 조용히 고개를 끄덕였다.",
+            "She looked up as he held the girl's hand and nodded.",
+            False,
+        ),
+        (
+            "allows_matching_male_pronoun",
+            "그가 문을 열자 차가운 바람이 불어왔다.",
+            "When he opened the door, a cold wind blew in.",
+            False,
+        ),
+    ],
+)
+def test_detect_explicit_ko_pronoun_polarity_mismatch(
+    name: str, raw: str, translation: str, expected: bool
+) -> None:
+    assert detect_explicit_ko_pronoun_polarity_mismatch(raw, translation) is expected, name
+
+
+def test_detect_adjacent_boundary_swaps_up_down_and_clean() -> None:
+    ko_pair = [
+        "갑자기 총소리가 대기를 가득 채웠고 괴물은 쓰러졌다. 어둠이 모두 사라졌다. 케일이 소총을 들고 서서 숨을 쉬고 있었다.",
+        '"가장 이상한 점프였어." 케일은 거칠게 숨을 내쉬었다. 그의 눈은 검게 빛났고 기운이 감돌았다. 갑옷의 색이 돌아왔고 눈도 노란색으로 돌아왔다.',
+    ]
+    swapped_up = [
+        "Suddenly gunfire filled the air and the monster collapsed. The darkness vanished completely. Standing over the creature was Kael, his chest heaving. For some reason his eyes gleamed dark and a shadowy aura clung to him. Yet as he spoke, color returned to his armor and his eyes turned yellow.",
+        '"That was the strangest jump." Kael exhaled.',
+    ]
+    clean_pair = [
+        "Suddenly gunfire filled the air and the monster collapsed. The darkness vanished. Kael stood holding his rifle, breathing heavily.",
+        '"That was the strangest jump," Kael exhaled harshly. His eyes gleamed dark as aura clung to him. Color returned to his armor and his eyes turned yellow.',
+    ]
+    assert detect_adjacent_boundary_swaps(ko_pair, swapped_up) == ((0, 1),)
+    assert detect_adjacent_boundary_swaps(list(reversed(ko_pair)), list(reversed(swapped_up))) == ((0, 1),)
+    assert detect_adjacent_boundary_swaps(ko_pair, clean_pair) == ()
+    with pytest.raises(ValueError, match="length mismatch"):
+        detect_adjacent_boundary_swaps(ko_pair, [clean_pair[0]])

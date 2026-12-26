@@ -343,3 +343,96 @@ def test_select_dpo_pair_thinking_mode_and_invariants() -> None:
 
     with pytest.raises(PreferenceVerificationError, match="nested|must not contain <think>"):
         load_dpo_jsonl(dumped.replace("Speakers: Yujin", "Speakers: <think>Yujin"))
+
+
+def test_select_multi_dpo_pairs_diverse_dedup_ties_and_weights() -> None:
+    from webnovel_tl.rl_env import (
+        HardGateResult,
+        RewardBreakdown,
+        build_nested_domain_balanced_order,
+        select_multi_dpo_pairs,
+    )
+
+    ctx = ChunkContext(
+        case_id="multi_1",
+        chunk_index=0,
+        source_paragraphs=("유진은 검을 뽑았다.",),
+        prev_tail=(),
+        glossary=(),
+        prev_summary="",
+        source_lang=SourceLang.KO,
+        genre="fantasy",
+    )
+
+    def _bd(total: float, *, cont=4.5, flu=4.5, voice=4.5, comp=4.5, passed=True, viols=()) -> RewardBreakdown:
+        return RewardBreakdown(
+            hard_gates=HardGateResult(passed=passed, violations=viols, penalty=0.0 if passed else 20.0),
+            static_score=100.0,
+            continuity_score=cont,
+            fluency_score=flu,
+            voice_score=voice,
+            completeness_score=comp,
+            rubric_score=total,
+            total_reward=total,
+        )
+
+    # All ties -> empty
+    tied = [(["Yujin drew his sword."], _bd(80.0)), (["Yujin pulled out the blade."], _bd(78.0))]
+    assert select_multi_dpo_pairs(ctx, tied, max_pairs=4, min_reward_margin=5.0) == []
+
+    # Duplicate candidates only -> single unique text -> empty
+    dups = [(["Yujin drew his sword."], _bd(85.0)), (["Yujin drew his sword."], _bd(60.0))]
+    assert select_multi_dpo_pairs(ctx, dups, max_pairs=4, min_reward_margin=5.0) == []
+
+    # One valid clean candidate + one failing gate -> 1 pair with weight 1.0
+    one_valid = [
+        (["Yujin drew his sword."], _bd(85.0)),
+        (["Yujin drew 검."], _bd(40.0, passed=False, viols=("cjk_leak",))),
+    ]
+    single_pairs = select_multi_dpo_pairs(ctx, one_valid, max_pairs=4, min_reward_margin=5.0)
+    assert len(single_pairs) == 1
+    assert single_pairs[0].sample_weight == pytest.approx(1.0)
+
+    # Rich 6-candidate pool (with duplicate) -> diverse selection:
+    # Slot 1: lowest clean (58.0, weak fluency)
+    # Slot 2: closest credible (78.0, weak voice)
+    # Slot 3: distinct defect (66.0, weak completeness)
+    # Slot 4: distinct defect (70.0, weak continuity)
+    pool = [
+        (["Yujin drew his blade in one clean motion."], _bd(90.0)),
+        (["Yujin drew his blade in one clean motion."], _bd(82.0)),  # dup of chosen -> deduped
+        (["Yujin pulled the sword out stiffly."], _bd(58.0, flu=2.0)),
+        (["Yujin drew his sword swiftly."], _bd(78.0, voice=3.0)),
+        (["Yujin moved."], _bd(66.0, comp=2.1)),
+        (["He drew the blade."], _bd(70.0, cont=2.3)),
+        (["Yujin unsheathed steel."], _bd(64.0, flu=2.5)),  # duplicate defect dim:fluency
+    ]
+    p1 = select_multi_dpo_pairs(ctx, pool, max_pairs=1, min_reward_margin=5.0)
+    assert len(p1) == 1 and p1[0].rejected_reward == 58.0 and p1[0].sample_weight == pytest.approx(1.0)
+
+    p2 = select_multi_dpo_pairs(ctx, pool, max_pairs=2, min_reward_margin=5.0)
+    assert [p.rejected_reward for p in p2] == [58.0, 78.0]
+    assert sum(p.sample_weight for p in p2) == pytest.approx(1.0)
+
+    p4 = select_multi_dpo_pairs(ctx, pool, max_pairs=4, min_reward_margin=5.0)
+    assert [p.rejected_reward for p in p4] == [58.0, 78.0, 66.0, 70.0]
+    assert sum(p.sample_weight for p in p4) == pytest.approx(1.0)
+    # Deterministic on repeat
+    assert select_multi_dpo_pairs(ctx, pool, max_pairs=4, min_reward_margin=5.0) == p4
+
+    # JSONL roundtrip preserves sample_weight
+    reloaded = load_dpo_jsonl(dump_dpo_jsonl(p4))
+    assert reloaded == p4
+    assert all(p.sample_weight == pytest.approx(0.25) for p in reloaded)
+
+    # Nested domain-balanced order is strictly nested and proportionally balanced at every prefix
+    domains = (["idiom"] * 40) + (["literary"] * 30) + (["fantasy"] * 20) + (["drama"] * 10)
+    order = build_nested_domain_balanced_order(domains, seed=42)
+    assert sorted(order) == list(range(100))
+    assert order == build_nested_domain_balanced_order(domains, seed=42)
+    for k in (20, 50, 80):
+        sub_doms = [domains[i] for i in order[:k]]
+        assert abs(sub_doms.count("idiom") - round(k * 0.4)) <= 1
+        assert abs(sub_doms.count("literary") - round(k * 0.3)) <= 1
+        assert abs(sub_doms.count("fantasy") - round(k * 0.2)) <= 1
+        assert abs(sub_doms.count("drama") - round(k * 0.1)) <= 1

@@ -25,6 +25,7 @@ for _cand_dir in (
         sys.path.insert(0, str(_cand_dir))
 
 from colab_model_utils import (  # noqa: E402
+    _build_thinking_close_ids,
     _choose_inference_plan,
     _estimate_model_params_billions,
     _format_eos_token_ids,
@@ -42,7 +43,8 @@ from colab_model_utils import (  # noqa: E402
     _should_add_special_tokens,
 )
 
-_ANY_THINK_RE = re.compile(r"</?think>|<\|?channel\|?>", re.IGNORECASE)
+_GEMMA_THOUGHT_OPEN_RE = re.compile(r"^\s*<\|channel>thought\s*\n?", re.IGNORECASE)
+_ANY_THINK_RE = re.compile(r"</?think>|<\|?channel\|?>|<\|think\|>", re.IGNORECASE)
 
 
 def _bootstrap_environment() -> Path:
@@ -99,7 +101,20 @@ def _bootstrap_environment() -> Path:
 
 
 def _clean_reasoning_text(text: str) -> str:
-    return _ANY_THINK_RE.sub("", text).strip()
+    cleaned = _GEMMA_THOUGHT_OPEN_RE.sub("", text, count=1)
+    return _ANY_THINK_RE.sub("", cleaned).strip()
+
+
+def _decode_reasoning_ids(tokenizer: Any, reason_ids: Sequence[int]) -> str:
+    """Decode Phase-1 reasoning token IDs cleanly for both XML <think> and Gemma 4 thought channels."""
+    raw_with_special = tokenizer.decode(reason_ids, skip_special_tokens=False)
+    if "<|channel>" in raw_with_special:
+        stripped = _GEMMA_THOUGHT_OPEN_RE.sub("", raw_with_special, count=1)
+        for sp in getattr(tokenizer, "all_special_tokens", ()) or ():
+            if sp:
+                stripped = stripped.replace(sp, "")
+        return _clean_reasoning_text(stripped)
+    return _clean_reasoning_text(tokenizer.decode(reason_ids, skip_special_tokens=True))
 
 
 def _extract_phase1_reasoning(
@@ -270,14 +285,21 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
 
-    sample_kwargs: dict[str, Any] = {
-        "do_sample": True,
-        "temperature": args.temperature,
-        "top_p": args.top_p,
-        "top_k": args.top_k,
-        "repetition_penalty": args.repetition_penalty,
-        "pad_token_id": pad_id,
-    }
+    if args.num_rollouts == 1 and args.temperature <= 0.0:
+        sample_kwargs: dict[str, Any] = {
+            "do_sample": False,
+            "repetition_penalty": args.repetition_penalty,
+            "pad_token_id": pad_id,
+        }
+    else:
+        sample_kwargs = {
+            "do_sample": True,
+            "temperature": args.temperature,
+            "top_p": args.top_p,
+            "top_k": args.top_k,
+            "repetition_penalty": args.repetition_penalty,
+            "pad_token_id": pad_id,
+        }
 
     def _encode_prompt_row(row: dict[str, Any]) -> tuple[Any, str, list[int]]:
         ctx, domain = deserialize_chunk_context(row)
@@ -423,13 +445,7 @@ def main(argv: list[str] | None = None) -> int:
                 rollouts = []
 
                 if thinking_on:
-                    close_tokens = (
-                        ([think_end_id] if think_end_id is not None else [])
-                        + tokenizer.encode(
-                            "\n\n" if think_end_id is not None else "\n</think>\n\n",
-                            add_special_tokens=False,
-                        )
-                    )
+                    close_tokens = _build_thinking_close_ids(tokenizer, think_end_id)
                     prefix_seqs: list[list[int]] = []
                     meta_items: list[tuple[str, int, bool, int]] = []
 
@@ -450,9 +466,7 @@ def main(argv: list[str] | None = None) -> int:
                                 eos_id=eos_ids,
                                 pad_id=pad_id,
                             )
-                            reason_text = _clean_reasoning_text(
-                                tokenizer.decode(reason_ids, skip_special_tokens=True)
-                            )
+                            reason_text = _decode_reasoning_ids(tokenizer, reason_ids)
                             prefix_seqs.append(prompt_ids_list + reason_ids + close_tokens)
                             meta_items.append((reason_text, len(reason_ids), forced_close, budget))
 
