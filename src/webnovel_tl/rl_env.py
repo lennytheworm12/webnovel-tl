@@ -118,6 +118,8 @@ class PreferencePair:
     thinking_mode: bool = False
     mask_think_loss: bool = False
     sample_weight: float = 1.0
+    chosen_edit_spans: tuple[tuple[int, int], ...] = ()
+    rejected_edit_spans: tuple[tuple[int, int], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         record: dict[str, Any] = {
@@ -139,6 +141,10 @@ class PreferencePair:
             record["mask_think_loss"] = True
         if self.sample_weight != 1.0:
             record["sample_weight"] = self.sample_weight
+        if self.chosen_edit_spans:
+            record["chosen_edit_spans"] = [[s, e] for s, e in self.chosen_edit_spans]
+        if self.rejected_edit_spans:
+            record["rejected_edit_spans"] = [[s, e] for s, e in self.rejected_edit_spans]
         return record
 
 
@@ -467,6 +473,19 @@ def verify_preference_pair(pair: PreferencePair) -> list[str]:
             violations.append("mask_think_loss requires chosen_reasoning == rejected_reasoning")
     if pair.sample_weight <= 0.0:
         violations.append(f"sample_weight must be > 0, got {pair.sample_weight}")
+    for side_name, spans, text in (
+        ("chosen_edit_spans", pair.chosen_edit_spans, pair.chosen),
+        ("rejected_edit_spans", pair.rejected_edit_spans, pair.rejected),
+    ):
+        for idx, span in enumerate(spans):
+            if len(span) != 2:
+                violations.append(f"{side_name}[{idx}] must be a (start, end) pair")
+                continue
+            start, end = span
+            if not (0 <= start <= end <= len(text)):
+                violations.append(
+                    f"{side_name}[{idx}] ({start}, {end}) out of bounds for len={len(text)}"
+                )
     return violations
 
 
@@ -863,6 +882,29 @@ def load_dpo_jsonl(text: str) -> list[PreferencePair]:
         if isinstance(sample_weight_raw, bool) or not isinstance(sample_weight_raw, (int, float)):
             raise ValueError("field 'sample_weight' must be a number")
 
+        def _parse_spans(field_name: str) -> tuple[tuple[int, int], ...]:
+            raw_spans = obj.get(field_name)
+            if raw_spans is None:
+                return ()
+            if not isinstance(raw_spans, list):
+                raise ValueError(f"field {field_name!r} must be a list of [start, end] pairs")
+            parsed: list[tuple[int, int]] = []
+            for item in raw_spans:
+                if (
+                    not isinstance(item, (list, tuple))
+                    or len(item) != 2
+                    or isinstance(item[0], bool)
+                    or isinstance(item[1], bool)
+                    or not isinstance(item[0], int)
+                    or not isinstance(item[1], int)
+                ):
+                    raise ValueError(f"invalid span entry in {field_name!r}: {item!r}")
+                parsed.append((int(item[0]), int(item[1])))
+            return tuple(parsed)
+
+        chosen_edit_spans = _parse_spans("chosen_edit_spans")
+        rejected_edit_spans = _parse_spans("rejected_edit_spans")
+
         pair = PreferencePair(
             case_id=str(obj["case_id"]),
             chunk_index=int(obj["chunk_index"]),
@@ -878,6 +920,8 @@ def load_dpo_jsonl(text: str) -> list[PreferencePair]:
             thinking_mode=thinking_mode,
             mask_think_loss=mask_think_loss,
             sample_weight=float(sample_weight_raw),
+            chosen_edit_spans=chosen_edit_spans,
+            rejected_edit_spans=rejected_edit_spans,
         )
         assert_valid_preference_pair(pair)
         pairs.append(pair)

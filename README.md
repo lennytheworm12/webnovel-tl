@@ -33,6 +33,9 @@ All local models are evaluated in single-pass non-thinking mode (`zero` alignmen
 | `Gemma-4-12B-it` **Stage 3 DPO R2** *(BF16, `rp=1.08 gen`)* | 73.96 | **74.10** | 68.75 | 77.21 | 71.95 | 73.19 | **73.27** |
 | `Gemma-4-12B-it` **Multi-Pair `k=4` DPO** *(BF16, `rp=1.08 all`)* | 74.78 | 73.13 | 68.56 | 77.84 | **73.54** | 73.57 | 73.18 |
 | **`Gemma-4-12B-it` Multi-Pair `k=4` DPO** *(BF16, `rp=1.08 gen`)* | **75.68** | 72.13 *(72.71\*)* | **69.20** | **80.95** | 71.76 *(71.04\*)* | **73.94** *(73.92\*)* | 72.98 *(73.18\*)* |
+| `Gemma-4-12B-it` **R4 Ctrl FullRewrite** *(BF16, `rp=1.08 gen`, 232p)* | 70.62 | 72.73 | 67.76 | 74.58 | 70.07 | 71.15 | 71.38 |
+| `Gemma-4-12B-it` **R4 MinEdit `w=1.0`** *(BF16, `rp=1.08 gen`, 232p)* | 73.34 | 72.92 | 66.57 | 77.50 | 72.00 | 72.47 | 72.30 |
+| `Gemma-4-12B-it` **R5 MinEdit `w=2.0`** *(BF16, `rp=1.08 gen`, 232p)* | 74.57 | 72.75 | 68.60 | 79.21 | 72.44 | 73.51 | 72.92 |
 | `Gemini 4 Hydrogen` *(frontier reference)* | 73.10 | 75.10 | 63.45 | 80.14 | 76.78 | 73.71 | 73.51 |
 | `Gemini 4 Helium (low)` *(frontier reference)* | 75.52 | 76.10 | 66.36 | 78.02 | 75.64 | 74.33 | 74.69 |
 | `Gemini 4 Neon` *(frontier reference)* | 75.61 | 77.00 | 74.55 | 81.56 | 77.30 | 77.20 | 76.63 |
@@ -44,7 +47,8 @@ Highlights across our post-trained Gemma 4 models (`0` alignment warnings, `0` h
   - **Surpasses `Gemini 4 Hydrogen` (`73.71`) on 5-suite Macro Average** and **wins direct position-swapped 5-suite H2H** on `gemini-decision-2` against both **`Gemini 4 Hydrogen`** (**`53.2%` Macro / `55.6%` Seg-Wtd**; **`53.4% / 55.9%`** with surgical guards; Drama `60.8%` [55.1–66.5%], Literary `56.3%` [50.0–62.6%]) and **`Gemini 4 Helium (low)`** (**`52.5%` Macro / `52.9%` Seg-Wtd**; **`52.7% / 53.4%`** with guards; winning `4/5` suites). *(Note: evaluated in merged `BF16` on the 5 development suites using `gemini-decision-2`; `Neon` still leads by `+3.26` Macro via higher `No-Omit` fidelity and long-context Continuity. Independent-judge, untouched fresh-book, and local Q4 deployment evals are next on [`ROADMAP.md`](ROADMAP.md).)*
   - **New local 12B highs across three suites:** **AIHub Drama (`75.68`**, ahead of `Neon` `75.61` and `Helium` `75.52`), **Webnovel Stress (`80.95`**, ahead of `Hydrogen` `80.14` and `Helium` `78.02`, `100.0` Static, `20/20` glossary), and **OOD Idiom (`69.20`**, `+5.75` over `Hydrogen` — driven entirely by **53 completely unseen idioms** at `67.93–68.72` vs `Hydrogen` `64.21` & `Helium` `64.86`, confirming zero memorization).
   - **Matches or beats single-pair R2 even at identical FLOPs (`58` steps / `74.9k` tok -> `73.49` Macro / `73.13` Seg-Wtd, `56.6%` Seg win)** and sweeps all `5/5` suites head-to-head vs R2 (`57.0% / 57.6%` at `rp=1.08 all`; `56.7% / 56.0%` at `rp=1.08 gen`).
-  - **Decoding, Precision & Off-Policy Scaling Diagnostics (Lessons #39–#42):** Matched-precision eval unmasked a `+1.67` NF4->BF16 gap on R1 (`71.59 -> 73.26`) and `-1.04` BF16->NF4 gap on R2 (`72.98 -> 71.94`); generated-only repetition penalty (`--rep-penalty-scope generated`) lifted R2 Literary `+2.48` & `No-Omit +7.5 pp` with `0` loops; exact SVD merging (`R1↔R2 α=0.25`) hit `73.62` Macro; and R3 off-policy full-rewrite scaling (`250–1,000` Neon pairs) proved precomputed-ref DPO+NLL beats reference-free CPO (`+3.21` pts) and lifts Literary `No-Omit +11.1 pp` (`76.2%`), while off-policy style drift motivates **Roadmap #4 (Minimal-Edit Pairs)** next.
+  - **Decoding, Precision & Off-Policy Scaling Diagnostics (Lessons #39–#42):** Matched-precision eval unmasked a `+1.67` NF4->BF16 gap on R1 (`71.59 -> 73.26`) and `-1.04` BF16->NF4 gap on R2 (`72.98 -> 71.94`); generated-only repetition penalty (`--rep-penalty-scope generated`) lifted R2 Literary `+2.48` & `No-Omit +7.5 pp` with `0` loops; exact SVD merging (`R1↔R2 α=0.25`) hit `73.62` Macro; and R3 off-policy full-rewrite scaling (`250–1,000` Neon pairs) proved precomputed-ref DPO+NLL beats reference-free CPO (`+3.21` pts) and lifts Literary `No-Omit +11.1 pp` (`76.2%`), while off-policy style drift motivated Roadmap #4/#5.
+  - **Minimal-Edit Pairs & Token-Level Preference Weighting (Roadmap #4 & #5, Lesson #43):** On `232` strictly matched on-policy `MP k=4 full` error prompts (`10.0%` mean / `7.7%` median chars changed vs `54.3%` for full Neon rewrites, lifting blind draft reward `59.07 -> 79.01`), `FullRewrite -> MinEdit w=1.0 -> MinEdit w=2.0` climbed monotonically across every aggregate metric — Disjoint 181-chunk Dev `70.73 -> 71.44 -> 71.90` (new-high `3.774` Completeness & `96.13%` gate pass), 5-Suite Macro `71.15 -> 72.47 -> 73.51 (+2.36)`, and Seg-Wtd `71.38 -> 72.30 -> 72.92 (+1.54)` — eliminating `85%` of off-policy drift while beating `MP k=4 full` on `No-Omit` / Completeness across all `5/5` suites (`Literary No-Omit 72.5%` `+6.9 pp`, `Drama No-Omit 89.3%` `+4.3 pp`, `Continuity 72.44`). `MP k=4 full` (`73.94`) remains primary Macro champion while `R5 MinEdit w=2.0` (`73.51 / 72.92`) sets the new local fidelity mark.
 - **`Gemma-4-E4B-it` Stage 3 DPO R2 (`63.30` avg, `+3.35` vs `E4B Base`, `+1.22` vs R1, `63.5%` avg win rate, 8 GB GPU class):**
   - **Completely eliminated the E4B Webnovel Stress regression (`58.37 -> 63.90`, `+5.53` vs R1, `+4.32` vs Base)** with `0` hard leaks (`Static 98.61`), `chrF++ 57.06`, and `Voice 3.03 -> 3.63`.
   - **Beats `E4B Base` >55% head-to-head on all 5 suites** (`65.5%` Drama, `64.4%` Literary `62.04`, `55.3%` Idiom `58.79`, `55.0%` Stress `63.90`, and `77.4%` Continuity `65.92`, `Flu 3.78`), while beating `Gemma-4-12B-it` Base on **AIHub Drama** (`65.86` vs `65.28`) and **Continuity** (`65.92` vs `63.52`).
@@ -72,8 +76,8 @@ flowchart LR
 - **Two-Layer Evaluation & RL Reward Environment (`webnovel_tl.rl_env`):**
   - **Layer 1 (Pure-stdlib deterministic hard gates):** alignment/paragraph count, active glossary adherence, Hanja parenthetical leaks, untranslated CJK, romanized/literal SFX, unbalanced quotes, length ratio outliers, pronoun gender mismatches, elder honorific downgrades, unexpected 1st-person shifts, repetition loops, MATTR lexical diversity, and narration tense drift.
   - **Layer 2 (Calibrated Decision API rubric + position-debiased A/B pairwise):** `continuity`, `standard`, and `general_prose` rubrics with deterministic SHA-256 sidecar score caching (`--scores-jsonl`, metadata/scores only — never stores passage text) for `$0` offline re-thresholding.
-  - **Iterative On-Policy Preference Tuning (`--exclude-prompts-jsonl`, `--reject-strategy near_miss`, `--loss-type cpo`):** Supports zero-overlap multi-round prompt banks, ALMA-R hard near-miss pair mining (contrasting best rollouts against clean stiff-but-valid near-misses rather than rare hard-gate glitches), and both DPO+NLL and reference-free length-normalized CPO losses.
-- **Explicit Typed IR & Invariant Verifiers:** Every pipeline stage communicates strictly via verified UTF-8 JSONL records (`ComparisonDocument`, `SFTExample`, `PreferencePair`) with strict eval-leakage assertions.
+  - **Iterative On-Policy & Token-Weighted Preference Tuning (`--exclude-prompts-jsonl`, `--reject-strategy near_miss`, `--edit-span-weight`, `--loss-type cpo`):** Supports zero-overlap multi-round prompt banks, ALMA-R hard near-miss pair mining, surgical minimal-edit span extraction (`webnovel_tl.minimal_edits`), token-level preference weighting (`--edit-span-weight` / `--token-weight-norm`), and both precomputed-ref DPO+NLL and reference-free CPO losses.
+- **Explicit Typed IR & Invariant Verifiers:** Every pipeline stage communicates strictly via verified UTF-8 JSONL records (`ComparisonDocument`, `SFTExample`, `PreferencePair`, `MinimalEditRecord`) with strict eval-leakage assertions.
 
 ---
 
@@ -84,14 +88,14 @@ flowchart LR
   - `extract.py` & `ingest.py` — Pure-stdlib `.epub`/`.html`/`.md`/`.txt` extraction and paragraph packing
   - `translate.py` — Chunked rolling-tail & active-glossary translator + OpenAI-compatible client
   - `bench.py` & `readability.py` — Pure-stdlib chrF++, failure detectors, and Layer 1 readability diagnostics
-  - `judge.py` & `rl_env.py` — Layer 2 calibrated rubrics, pairwise A/B evaluator, hard gates, and DPO pair selection
+  - `judge.py`, `rl_env.py` & `minimal_edits.py` — Layer 2 calibrated rubrics, pairwise A/B evaluator, hard gates, DPO pair selection, and surgical minimal-edit IR + char-span alignment
   - `dataset.py` — Quality-filtered SFT builder, deduplication, and leakage verifier
   - `cli.py` — Thin CLI driver (`extract`, `pack`, `verify`, `report`, `translate`, `bench`, `build-sft`)
 - `scripts/` — Training, distillation, filtering, DPO rollout/scoring, and Colab L4/T4 evaluation drivers
 - `benchmarks/` — Original synthetic Korean webnovel test suites (`24–48` segments) and historical baseline reports
 - `data/README.md` — Training corpus breakdown, filtering thresholds, and synthetic JSONL schema examples
-- `EXPERIMENTS.md` — Detailed chronological research log (Lessons #1–#42)
-- `tests/` — Unit and integration test suite (`382` tests)
+- `EXPERIMENTS.md` — Detailed chronological research log (Lessons #1–#43)
+- `tests/` — Unit and integration test suite (`391` tests)
 
 ---
 

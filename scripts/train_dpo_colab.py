@@ -15,7 +15,7 @@ import sys
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 COLAB_REPO_DIR = Path("/content/webnovel-tl")
 COLAB_BUNDLE_ZIP = Path("/content/webnovel_tl_bundle.zip")
@@ -228,22 +228,245 @@ def _encode_dpo_pair(
             tokenizer(rejected_full[len(think_prefix_str) :], add_special_tokens=False)["input_ids"]
         )
         loss_start_len = len(think_prefix_ids)
+        chosen_search_from = len(think_prefix_str)
+        rejected_search_from = len(think_prefix_str)
     else:
         prompt_ids, chosen_ids = _tokenize_prompt_and_full(tokenizer, prompt_text, chosen_full)
         _, rejected_ids = _tokenize_prompt_and_full(tokenizer, prompt_text, rejected_full)
         loss_start_len = len(prompt_ids)
+        chosen_search_from = len(prompt_text)
+        rejected_search_from = len(prompt_text)
+
+    chosen_answer_start = chosen_full.find(pair.chosen, chosen_search_from)
+    if chosen_answer_start < 0:
+        chosen_answer_start = chosen_search_from
+    rejected_answer_start = rejected_full.find(pair.rejected, rejected_search_from)
+    if rejected_answer_start < 0:
+        rejected_answer_start = rejected_search_from
 
     return {
         "prompt_text": prompt_text,
         "chosen_full": chosen_full,
+        "rejected_full": rejected_full,
+        "chosen_answer_start": chosen_answer_start,
+        "chosen_answer_end": chosen_answer_start + len(pair.chosen),
+        "rejected_answer_start": rejected_answer_start,
+        "rejected_answer_end": rejected_answer_start + len(pair.rejected),
         "loss_start_len": loss_start_len,
         "mask_think_loss": mask_think,
         "chosen_ids": chosen_ids,
         "rejected_ids": rejected_ids,
+        "add_special_tokens": add_special,
     }
 
 
 VALID_LOSS_TYPES: frozenset[str] = frozenset({"dpo", "cpo"})
+VALID_TOKEN_WEIGHT_NORMS: frozenset[str] = frozenset({"mean", "sum"})
+
+
+def _compute_token_char_intervals(
+    tokenizer: Any,
+    full_text: str,
+    token_ids: Sequence[int],
+    *,
+    add_special_tokens: bool,
+) -> list[tuple[int, int]]:
+    """Map each token index in `token_ids` to its half-open [start, end) char span in `full_text`.
+
+    Uses HF fast-tokenizer `offset_mapping` when available and exact; falls back to
+    monotonic per-token decode alignment so slow SentencePiece and lightweight test
+    tokenizers are handled identically (including multi-byte Korean Unicode).
+    """
+    n_tok = len(token_ids)
+    if n_tok == 0:
+        return []
+
+    try:
+        enc = tokenizer(
+            full_text,
+            add_special_tokens=add_special_tokens,
+            return_offsets_mapping=True,
+        )
+        enc_ids = list(enc.get("input_ids", ()))
+        offsets = enc.get("offset_mapping")
+        if offsets is not None and len(offsets) == n_tok and enc_ids == list(token_ids):
+            return [(int(s), int(e)) for s, e in offsets]
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Fallback: align decoded pieces monotonically inside full_text
+    special_ids = set(getattr(tokenizer, "all_special_ids", ()) or ())
+    intervals: list[tuple[int, int]] = []
+    cursor = 0
+    text_len = len(full_text)
+    for tok_id in token_ids:
+        if tok_id in special_ids:
+            intervals.append((cursor, cursor))
+            continue
+        piece = ""
+        if hasattr(tokenizer, "decode"):
+            try:
+                piece = tokenizer.decode([int(tok_id)], skip_special_tokens=False)
+            except Exception:  # noqa: BLE001
+                piece = ""
+        if not piece:
+            intervals.append((cursor, cursor))
+            continue
+        pos = full_text.find(piece, cursor)
+        if pos >= 0:
+            end = pos + len(piece)
+            intervals.append((pos, end))
+            cursor = end
+        else:
+            # Handle SentencePiece leading space or byte-fallback pieces
+            stripped = piece.lstrip(" \u2581")
+            if stripped:
+                pos2 = full_text.find(stripped, cursor)
+                if pos2 >= 0:
+                    end2 = pos2 + len(stripped)
+                    intervals.append((pos2, end2))
+                    cursor = end2
+                    continue
+            # Preserve progress without overflowing bounds
+            end_fallback = min(text_len, cursor + len(piece))
+            intervals.append((cursor, end_fallback))
+            cursor = end_fallback
+    return intervals
+
+
+def normalize_token_weights(
+    weights: Sequence[float],
+    *,
+    norm_mode: str = "mean",
+) -> tuple[list[float], float]:
+    """Normalize per-token completion weights and return (normalized_weights, effective_denom).
+
+    - `norm_mode="mean"`: rescales positive weights so `sum(w_norm) == active_count`
+      (and `effective_denom == active_count`). When all active tokens have uniform weight
+      1.0, `w_norm == weights` identically, recovering exact baseline DPO & CPO loss/grads.
+    - `norm_mode="sum"`: rescales positive weights so `sum(w_norm) == 1.0`
+      (and `effective_denom == 1.0`) for a length-normalized weighted average objective.
+    """
+    if norm_mode not in VALID_TOKEN_WEIGHT_NORMS:
+        raise ValueError(
+            f"norm_mode must be one of {sorted(VALID_TOKEN_WEIGHT_NORMS)}, got {norm_mode!r}"
+        )
+    active = [w for w in weights if w > 0.0]
+    active_count = len(active)
+    raw_sum = float(sum(active))
+    if active_count == 0 or raw_sum <= 0.0:
+        return [0.0] * len(weights), 1.0
+    if norm_mode == "sum":
+        scale = 1.0 / raw_sum
+        return [float(w * scale) if w > 0.0 else 0.0 for w in weights], 1.0
+    scale = float(active_count) / raw_sum
+    return [float(w * scale) if w > 0.0 else 0.0 for w in weights], float(active_count)
+
+
+def map_char_spans_to_completion_weights(
+    tokenizer: Any,
+    full_text: str,
+    token_ids: Sequence[int],
+    *,
+    loss_start_len: int,
+    answer_char_start: int,
+    answer_char_end: int,
+    char_spans: Sequence[tuple[int, int]],
+    edit_span_weight: float = 1.0,
+    unchanged_weight: float = 1.0,
+    add_special_tokens: bool = True,
+    pad_token_id: int | None = None,
+    norm_mode: str = "mean",
+) -> tuple[list[float], float]:
+    """Map answer-relative char edit spans to completion-token weights (Roadmap #5).
+
+    Conventions:
+      - Prompt tokens (`index < loss_start_len`) are excluded; returned list has exact
+        length `max(0, len(token_ids) - loss_start_len)`.
+      - Padding tokens (`token_id == pad_token_id`) receive weight `0.0`.
+      - Unchanged completion tokens keep nonzero `unchanged_weight` (> 0).
+      - Non-empty edit spans `[s, e)` boost every overlapping answer token to
+        `edit_span_weight`.
+      - Zero-width boundary spans `[pos, pos)` (e.g., an omission in rejected with no
+        deleted text, or a pure deletion in chosen) boost the adjacent decision-boundary
+        token: the active answer token covering `pos` (`t_s <= pos < t_e`), or if `pos`
+        falls between tokens / at end-of-answer (within visible non-truncated text), the
+        immediately adjacent active answer token.
+      - Truncated sequences (`token_ids` shorter than `full_text`) safely ignore spans
+        beyond the visible decoded prefix.
+    """
+    if edit_span_weight <= 0.0:
+        raise ValueError(f"edit_span_weight must be > 0, got {edit_span_weight}")
+    if unchanged_weight <= 0.0:
+        raise ValueError(f"unchanged_weight must be > 0, got {unchanged_weight}")
+
+    comp_ids = list(token_ids[loss_start_len:])
+    n_comp = len(comp_ids)
+    if n_comp == 0:
+        return [], 1.0
+
+    raw_weights: list[float] = [
+        0.0 if (pad_token_id is not None and tid == pad_token_id) else float(unchanged_weight)
+        for tid in comp_ids
+    ]
+
+    if not char_spans or edit_span_weight == unchanged_weight:
+        return normalize_token_weights(raw_weights, norm_mode=norm_mode)
+
+    all_intervals = _compute_token_char_intervals(
+        tokenizer,
+        full_text,
+        token_ids,
+        add_special_tokens=add_special_tokens,
+    )
+    comp_intervals = all_intervals[loss_start_len:]
+    active_answer_indices = [
+        k
+        for k, (t_s, t_e) in enumerate(comp_intervals)
+        if raw_weights[k] > 0.0 and t_e > t_s and t_s < answer_char_end and t_e > answer_char_start
+    ]
+    if not active_answer_indices:
+        return normalize_token_weights(raw_weights, norm_mode=norm_mode)
+
+    visible_end_char = max(comp_intervals[k][1] for k in active_answer_indices)
+    first_ans_idx = active_answer_indices[0]
+    last_ans_idx = active_answer_indices[-1]
+
+    for rel_start, rel_end in char_spans:
+        abs_s = answer_char_start + int(rel_start)
+        abs_e = answer_char_start + int(rel_end)
+        if abs_s < abs_e:
+            for k in active_answer_indices:
+                t_s, t_e = comp_intervals[k]
+                if t_s < abs_e and t_e > abs_s:
+                    raw_weights[k] = float(edit_span_weight)
+        else:
+            # Zero-width boundary (omission / deletion point): mark adjacent decision boundary
+            if abs_s > visible_end_char:
+                # Boundary was truncated beyond max_seq_len -> skip safely
+                continue
+            chosen_k: int | None = None
+            for k in active_answer_indices:
+                t_s, t_e = comp_intervals[k]
+                if t_s <= abs_s < t_e:
+                    chosen_k = k
+                    break
+            if chosen_k is None:
+                if abs_s <= comp_intervals[first_ans_idx][0]:
+                    chosen_k = first_ans_idx
+                elif abs_s >= comp_intervals[last_ans_idx][1]:
+                    chosen_k = last_ans_idx
+                else:
+                    # Between two answer tokens (e.g. skipped whitespace) -> pick the following token
+                    for k in active_answer_indices:
+                        if comp_intervals[k][0] >= abs_s:
+                            chosen_k = k
+                            break
+                    if chosen_k is None:
+                        chosen_k = last_ans_idx
+            raw_weights[chosen_k] = float(edit_span_weight)
+
+    return normalize_token_weights(raw_weights, norm_mode=norm_mode)
 
 
 def parse_pair_milestones(raw: str) -> tuple[int, ...]:
@@ -282,8 +505,8 @@ def compute_dpo_loss(
             f"loss_type must be one of {sorted(VALID_LOSS_TYPES)}, got {loss_type!r}"
         )
 
-    c_tok = max(1, int(chosen_token_count))
-    r_tok = max(1, int(rejected_token_count))
+    c_tok = max(1e-8, float(chosen_token_count))
+    r_tok = max(1e-8, float(rejected_token_count))
 
     if loss_type == "cpo":
         avg_chosen = policy_chosen_logp / c_tok
@@ -320,8 +543,8 @@ def compute_dpo_loss(
     return total_loss, metrics
 
 
-def _sequence_logprob(model: Any, input_ids: Any, prompt_len: int) -> Any:
-    """Compute summed log-probability over completion tokens starting at prompt_len.
+def _sequence_token_logprobs(model: Any, input_ids: Any, prompt_len: int) -> Any:
+    """Return 1-D per-token log-probabilities `[T_comp]` for completion tokens starting at prompt_len.
 
     Projects only completion hidden states `[:, target_start:-1, :]` through `lm_head`
     (applying `final_logit_softcapping` when configured) so large-vocab models like
@@ -333,7 +556,7 @@ def _sequence_logprob(model: Any, input_ids: Any, prompt_len: int) -> Any:
     target_start = max(0, prompt_len - 1)
     targets = input_ids[:, target_start + 1 :]
     if targets.shape[1] == 0:
-        return input_ids.new_zeros((), dtype=torch.float32)
+        return input_ids.new_zeros((0,), dtype=torch.float32)
 
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     backbone = getattr(base, "model", None)
@@ -359,7 +582,33 @@ def _sequence_logprob(model: Any, input_ids: Any, prompt_len: int) -> Any:
 
     log_probs = F.log_softmax(logits, dim=-1)
     token_log_probs = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-    return token_log_probs.sum()
+    return token_log_probs.squeeze(0)
+
+
+def _sequence_logprob(
+    model: Any,
+    input_ids: Any,
+    prompt_len: int,
+    *,
+    token_weights: Sequence[float] | Any | None = None,
+) -> Any:
+    """Compute (optionally token-weighted) summed log-prob over completion tokens starting at prompt_len."""
+    import torch
+
+    token_log_probs = _sequence_token_logprobs(model, input_ids, prompt_len)
+    if token_log_probs.numel() == 0:
+        return input_ids.new_zeros((), dtype=torch.float32)
+    if token_weights is None:
+        return token_log_probs.sum()
+    if isinstance(token_weights, torch.Tensor):
+        w = token_weights.to(device=token_log_probs.device, dtype=token_log_probs.dtype)
+    else:
+        w = torch.tensor(list(token_weights), device=token_log_probs.device, dtype=token_log_probs.dtype)
+    if w.numel() != token_log_probs.numel():
+        raise ValueError(
+            f"token_weights length ({w.numel()}) != completion tokens ({token_log_probs.numel()})"
+        )
+    return (token_log_probs * w).sum()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -376,6 +625,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--beta", type=float, default=0.1)
     parser.add_argument("--nll-weight", type=float, default=0.05)
+    parser.add_argument(
+        "--edit-span-weight",
+        type=float,
+        default=1.0,
+        help="Roadmap #5: relative token weight on edited char spans (1.0 = uniform; e.g. 2.0 for 2x boost).",
+    )
+    parser.add_argument(
+        "--token-weight-norm",
+        choices=["mean", "sum"],
+        default="mean",
+        help="Token-weight normalization: 'mean' preserves active token count scale; 'sum' uses length-normalized average.",
+    )
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--grad-accum", type=int, default=4)
@@ -463,6 +724,52 @@ def main(argv: list[str] | None = None) -> int:
             answer_masked_count += 1
         elif thinking_on:
             full_thinking_count += 1
+        c_spans = getattr(pair, "chosen_edit_spans", ())
+        r_spans = getattr(pair, "rejected_edit_spans", ())
+        use_token_weights = bool(
+            args.token_weight_norm == "sum"
+            or (args.edit_span_weight != 1.0 and (c_spans or r_spans))
+        )
+        eff_pad_id = (
+            tokenizer.pad_token_id
+            if tokenizer.pad_token_id != tokenizer.eos_token_id
+            else None
+        )
+        if use_token_weights:
+            chosen_w, chosen_denom = map_char_spans_to_completion_weights(
+                tokenizer,
+                enc["chosen_full"],
+                chosen_ids,
+                loss_start_len=enc["loss_start_len"],
+                answer_char_start=enc["chosen_answer_start"],
+                answer_char_end=enc["chosen_answer_end"],
+                char_spans=c_spans,
+                edit_span_weight=args.edit_span_weight,
+                unchanged_weight=1.0,
+                add_special_tokens=enc["add_special_tokens"],
+                pad_token_id=eff_pad_id,
+                norm_mode=args.token_weight_norm,
+            )
+            rejected_w, rejected_denom = map_char_spans_to_completion_weights(
+                tokenizer,
+                enc["rejected_full"],
+                rejected_ids,
+                loss_start_len=enc["loss_start_len"],
+                answer_char_start=enc["rejected_answer_start"],
+                answer_char_end=enc["rejected_answer_end"],
+                char_spans=r_spans,
+                edit_span_weight=args.edit_span_weight,
+                unchanged_weight=1.0,
+                add_special_tokens=enc["add_special_tokens"],
+                pad_token_id=eff_pad_id,
+                norm_mode=args.token_weight_norm,
+            )
+        else:
+            chosen_w = None
+            rejected_w = None
+            chosen_denom = float(max(1, len(chosen_ids) - enc["loss_start_len"]))
+            rejected_denom = float(max(1, len(rejected_ids) - enc["loss_start_len"]))
+
         encoded_pairs.append(
             {
                 "prompt_key": f"{pair.case_id}#{pair.chunk_index}",
@@ -471,6 +778,10 @@ def main(argv: list[str] | None = None) -> int:
                 "mask_think_loss": enc["mask_think_loss"],
                 "chosen_ids": chosen_ids,
                 "rejected_ids": rejected_ids,
+                "chosen_weights": chosen_w,
+                "rejected_weights": rejected_w,
+                "chosen_denom": chosen_denom,
+                "rejected_denom": rejected_denom,
             }
         )
 
@@ -527,8 +838,22 @@ def main(argv: list[str] | None = None) -> int:
             for item in encoded_pairs:
                 c_t = torch.tensor([item["chosen_ids"]], device=model.device, dtype=torch.long)
                 r_t = torch.tensor([item["rejected_ids"]], device=model.device, dtype=torch.long)
-                item["ref_chosen_logp"] = float(_sequence_logprob(model, c_t, item["loss_start_len"]).item())
-                item["ref_rejected_logp"] = float(_sequence_logprob(model, r_t, item["loss_start_len"]).item())
+                item["ref_chosen_logp"] = float(
+                    _sequence_logprob(
+                        model,
+                        c_t,
+                        item["loss_start_len"],
+                        token_weights=item.get("chosen_weights"),
+                    ).item()
+                )
+                item["ref_rejected_logp"] = float(
+                    _sequence_logprob(
+                        model,
+                        r_t,
+                        item["loss_start_len"],
+                        token_weights=item.get("rejected_weights"),
+                    ).item()
+                )
 
     # 2. Prepare trainable QLoRA policy (if starting from Base, attach fresh LoRA)
     _set_use_cache(model, False)
@@ -614,8 +939,18 @@ def main(argv: list[str] | None = None) -> int:
             c_comp_tok = max(1, len(item["chosen_ids"]) - l_start)
             r_comp_tok = max(1, len(item["rejected_ids"]) - l_start)
 
-            pi_c = _sequence_logprob(model, c_t, l_start)
-            pi_r = _sequence_logprob(model, r_t, l_start)
+            pi_c = _sequence_logprob(
+                model,
+                c_t,
+                l_start,
+                token_weights=item.get("chosen_weights"),
+            )
+            pi_r = _sequence_logprob(
+                model,
+                r_t,
+                l_start,
+                token_weights=item.get("rejected_weights"),
+            )
             loss, m = compute_dpo_loss(
                 pi_c,
                 pi_r,
@@ -623,8 +958,8 @@ def main(argv: list[str] | None = None) -> int:
                 item["ref_rejected_logp"],
                 beta=args.beta,
                 nll_weight=args.nll_weight,
-                chosen_token_count=c_comp_tok,
-                rejected_token_count=r_comp_tok,
+                chosen_token_count=item.get("chosen_denom", c_comp_tok),
+                rejected_token_count=item.get("rejected_denom", r_comp_tok),
                 loss_type=args.loss_type,
             )
             sample_w = float(item.get("sample_weight", 1.0))
@@ -703,6 +1038,9 @@ def main(argv: list[str] | None = None) -> int:
         "lora_target_modules": lora_target_modules,
         "beta": args.beta,
         "nll_weight": args.nll_weight,
+        "edit_span_weight": args.edit_span_weight,
+        "token_weight_norm": args.token_weight_norm,
+        "token_weighted_pairs": sum(1 for it in encoded_pairs if it.get("chosen_weights") is not None),
         "lr": args.lr,
         "epochs": args.epochs,
         "usable_pairs": len(encoded_pairs),

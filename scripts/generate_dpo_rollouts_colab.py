@@ -197,6 +197,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--top-k", type=int, default=40)
     parser.add_argument("--repetition-penalty", type=float, default=1.08)
+    parser.add_argument(
+        "--rep-penalty-scope",
+        choices=["all", "generated"],
+        default="all",
+        help="Apply repetition penalty to prompt+generated tokens ('all') or generated tokens only ('generated').",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--revision", default=None)
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -208,10 +214,39 @@ def main(argv: list[str] | None = None) -> int:
 
     import torch
     import transformers
-    from transformers import AutoTokenizer
+    from transformers import AutoTokenizer, LogitsProcessor, LogitsProcessorList
 
     from build_dpo_prompts import deserialize_chunk_context
     from webnovel_tl.translate import build_translation_messages
+
+    class _GeneratedOnlyRepetitionPenalty(LogitsProcessor):
+        """Apply repetition penalty strictly to generated tokens (idx >= prompt_len)."""
+
+        def __init__(self, penalty: float, prompt_len: int) -> None:
+            if penalty <= 0.0:
+                raise ValueError(f"penalty must be > 0, got {penalty}")
+            self.penalty = float(penalty)
+            self.prompt_len = max(0, int(prompt_len))
+
+        def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
+            if self.penalty == 1.0 or input_ids.shape[1] <= self.prompt_len:
+                return scores
+            gen_ids = input_ids[:, self.prompt_len :]
+            score = torch.gather(scores, 1, gen_ids)
+            score = torch.where(score < 0, score * self.penalty, score / self.penalty)
+            return scores.scatter(1, gen_ids, score)
+
+    def _build_rep_kwargs(prompt_width: int) -> dict[str, Any]:
+        if args.repetition_penalty == 1.0:
+            return {"repetition_penalty": 1.0}
+        if args.rep_penalty_scope == "generated":
+            return {
+                "repetition_penalty": 1.0,
+                "logits_processor": LogitsProcessorList(
+                    [_GeneratedOnlyRepetitionPenalty(args.repetition_penalty, prompt_width)]
+                ),
+            }
+        return {"repetition_penalty": args.repetition_penalty}
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required for DPO rollout generation")
@@ -286,9 +321,11 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.num_rollouts == 1 and args.temperature <= 0.0:
+        model.generation_config.temperature = None
+        model.generation_config.top_p = None
+        model.generation_config.top_k = None
         sample_kwargs: dict[str, Any] = {
             "do_sample": False,
-            "repetition_penalty": args.repetition_penalty,
             "pad_token_id": pad_id,
         }
     else:
@@ -297,7 +334,6 @@ def main(argv: list[str] | None = None) -> int:
             "temperature": args.temperature,
             "top_p": args.top_p,
             "top_k": args.top_k,
-            "repetition_penalty": args.repetition_penalty,
             "pad_token_id": pad_id,
         }
 
@@ -386,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
                             max_new_tokens=args.max_new_tokens,
                             num_return_sequences=args.num_rollouts,
                             eos_token_id=eos_stop,
+                            **_build_rep_kwargs(batch_prompt_width),
                             **sample_kwargs,
                         )
                 except RuntimeError as exc:
@@ -456,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
                                 max_new_tokens=budget,
                                 num_return_sequences=k_cnt,
                                 eos_token_id=phase1_eos,
+                                **_build_rep_kwargs(prompt_len),
                                 **sample_kwargs,
                             )
                         for r_i in range(out1.shape[0]):
@@ -481,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
                             **ans_batch,
                             max_new_tokens=args.max_new_tokens,
                             eos_token_id=eos_stop,
+                            **_build_rep_kwargs(batch_prompt_width),
                             **sample_kwargs,
                         )
                     for r_i, (reason_text, think_tok, forced_close, budget) in enumerate(meta_items):
@@ -503,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
                                 max_new_tokens=args.max_new_tokens,
                                 num_return_sequences=batch_k,
                                 eos_token_id=eos_stop,
+                                **_build_rep_kwargs(prompt_len),
                                 **sample_kwargs,
                             )
                         for r_i in range(out.shape[0]):
