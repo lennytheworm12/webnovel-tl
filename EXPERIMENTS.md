@@ -23,8 +23,9 @@ Self-contained engineering and experiment log for picking up development cold fr
 - `diagnostics.py` — Stage 5.5 diagnostic suite (`CandidateMetrics`, `ChunkRolloutGroup`, exact combinatorial `exact_best_of_n_expectation`, pure-stdlib `select_mbr_chrf`, `select_by_logprob`, `select_by_min_entropy`, `analyze_objective_interference`, and independent position-swapped blind A/B cross-judge utilities).
 - `mqm.py` — Source-grounded MQM error-span evaluator (`MQMSeverity`, `MQMCategory`, `CorruptionType`, `MQMErrorSpan`, `MQMReport`, verbatim Korean substring grounding & 10-paragraph normalized scoring `verify_and_score_mqm_spans`, `CorruptionChallengeItem`, `verify_corruption_item`, and `evaluate_judge_calibration`).
 - `aux_tasks.py` — Deterministic `0/1` verifiable Korean comprehension & bilingual-verification IR (`AuxTaskType` including 3–5 option human-authored Suite A tasks `haerae_reading`, `haerae_wsd`, `haerae_rare_words`, `klue_nli`, `VerifiableAuxItem` with `question_polarity`, `verify_aux_item`, JSONL I/O, `build_aux_task_messages`, `parse_aux_answer`, `make_polarity_reversed_items`, `score_counterbalanced_contradictions`, binary contradiction confusion metrics, and paired `score_aux_predictions`).
+- `contrastive_eval.py` — Suite B 4-variant Minimal-Pair Contrastive Translation Consistency IR (`TransformCategory` across 12 semantic transformations, `ContrastiveQuad`, `ContrastiveProbe`, strict verifier `verify_contrastive_quad`, deterministic 4-variant expansion `expand_quad_to_probes`, prompt builder, `parse_ab_answer`, and `score_contrastive_quads` measuring `4/4` consistency, Korean flip sensitivity, position bias, and English-fluency preference bias).
 - `cli.py` — Thin CLI: `extract`, `pack`, `verify`, `report`, `translate`, `translate-book`, `bench`, `build-sft`.
-- Tests: `python -m pytest -v` (`402` git-tracked unit tests passing, covering dual-lane non-thinking/Gemma-4 native thinking, generated-only repetition penalty, deterministic guards, exact SVD LoRA merge, multi-pair DPO selection, direct-mode teacher-vs-student scoring, minimal-edit IR & span alignment, PyTorch forward/backward token-weighted DPO/CPO loss equivalence, exact Best-of-N/MBR/interference math, zero-VRAM-bloat streaming logprob/entropy recording, source-grounded MQM span verification & corruption calibration, polarity-counterbalanced contradiction scoring, and Suite A human-authored Korean benchmark parsers).
+- Tests: `python -m pytest -v` (`412` git-tracked unit tests passing, covering dual-lane non-thinking/Gemma-4 native thinking, generated-only repetition penalty, deterministic guards, exact SVD LoRA merge, multi-pair DPO selection, direct-mode teacher-vs-student scoring, minimal-edit IR & span alignment, PyTorch forward/backward token-weighted DPO/CPO loss equivalence, exact Best-of-N/MBR/interference math, zero-VRAM-bloat streaming logprob/entropy recording, source-grounded MQM span verification & corruption calibration, polarity-counterbalanced contradiction scoring, Suite A human-authored Korean benchmark parsers, and Suite B 4-variant contrastive bias immunity).
 
 ### Public Benchmarks & Training Seeds (`benchmarks/`)
 - `benchmarks/ko_webnovel_stress.jsonl` — 24-segment original Korean stress test (`ko_webnovel_stress_v1`, 10 glossary terms).
@@ -672,12 +673,52 @@ Scored with [`run_readability_eval.py`](scripts/run_readability_eval.py) (`--rub
     | `MP k=4 full` *(L4 NF4)* | 82.2% | 76.0% | 84.0% | 76.0% | 92.7% |
     | `R5 MinEdit w=2.0` *(L4 NF4)* | 82.2% | **77.3%** | 84.0% | 74.0% | 93.3% |
     | `Flash-Lite` *(Ref, untouched)* | **91.2%** | 90.7% | 92.0% | 89.3% | 92.7% |
+    | **`Gemini Hydrogen (Low)`** *(Ref, untouched)* | **94.5%** | 94.7% | 94.0% | 92.0% | 97.3% |
+    | **`Gemini Helium (Low)`** *(Ref, untouched)* | **95.5%** | 96.7% | 93.3% | 93.3% | 98.7% |
     | `Flash` *(Ref, untouched)* | **97.7%** | 98.0% | 97.3% | 96.7% | 98.7% |
+    | **`Gemini Neon (Low)`** *(Ref, untouched)* | **98.0%** | 98.0% | 97.3% | 97.3% | 99.3% |
 
     - **Outcome (Confound Ruled Out + Unbiased Human-Authored Headroom Pinpointed):**
       1. **YES-bias is definitively ruled out — bilingual error-detection genuinely degraded across every post-training stage:** Even when flipping the prompt so flagging a defect requires answering **`YES`** (*"Does this contain a semantic error?"*), `Base 12B` catches **`60.0%` (`15/25`)** while `MP k=4 full` and `R5 MinEdit w=2.0` both collapse **`-32.0 pp` to `28.0%` (`7/25`)** (`8` lost vs `0` gained, exact two-sided McNemar `p = 0.0078`). Across all `50` counterbalanced pairs, consistent `2/2` accuracy drops monotonically (`62.0% → 58.0% → 50.0% → 48.0%`; `8` lost vs `1` gained, `p = 0.039`), `YES-Bias` actually *decreased* (`18.0% → 10.0%`), clean specificity also fell (`80.0% → 72.0%`), and consistent `2/2` detection of `MP k=4`'s own real `dev_untouched_v1` errors fell nearly **3×** (`36.4% → 13.6%`). Even surgical `R5 MinEdit w=2.0` DPO did not recover verification discrimination (`48.0%` / `24.0%` / `13.6%`).
-      2. **Zero catastrophic forgetting on 600 human-authored Korean items (`Base 81.7% → MP k=4 / R5 = 82.2%`), with a clean `20+ pp` non-saturated frontier gap:** `MP k=4` already ties `Flash-Lite` on `KLUE-NLI` (`92.7%`), while lagging massively on **`HAERAE Reading` (`76.0%` vs `90.7%` `Flash-Lite` / `98.0%` `Flash`)**, **`HAERAE Rare Words` (`76.0%` vs `89.3%` / `96.7%`)**, and **`HAERAE WSD` (`84.0%` vs `92.0%` / `97.3%`)**.
-      3. **Ready for Phase 1.5B (4-variant Minimal-Pair Contrastive Suite B) & Phase 2 Factorial Training (`MP k=4` / `Replay Control` / `Comp+Replay` / `Verif+Replay` / `Comp+Verif+Replay`)** with sealed `untouched_v2` held strictly untouched until final evaluation!
+      2. **Zero catastrophic forgetting on 600 human-authored Korean items (`Base 81.7% → MP k=4 / R5 = 82.2%`), with a clean monotonic frontier ladder (`91.2% → 94.5% → 95.5% → 98.0%`):** `MP k=4` already ties `Flash-Lite` on `KLUE-NLI` (`92.7%`), while lagging by `16–22 pp` on **`HAERAE Reading` (`76.0%` vs `94.7%` Hydrogen / `98.0%` Neon)** and **`HAERAE Rare Words` (`76.0%` vs `92.0%` Hydrogen / `97.3%` Neon)**.
+      3. **Ready for Phase 1.5B (Suite B) & Phase 2 Factorial Training (`MP k=4` / `Replay Control` / `Comp+Replay` / `Verif+Replay` / `Comp+Verif+Replay`)** with sealed `untouched_v2` held strictly untouched until final evaluation!
+48. **Phase 1.5B — Suite B (`500` 4-Variant Minimal-Pair Contrastive Translation Consistency Quads = `2,000` Deterministic Probes, `~1.6 CU` on Colab A100 BF16, `$0` API Cost):**
+    - **Goal:** Construct a brand-new, zero-contamination, fluency-bias-immune and position-bias-immune deterministic translation-fidelity benchmark (`src/webnovel_tl/contrastive_eval.py`, [`scripts/eval_contrastive_colab.py`](scripts/eval_contrastive_colab.py)) across all **12 controlled semantic transformations**, where each quad expands into 4 counterbalanced probes (`KO_orig/KO_mod × (A,B)/(B,A)`) and full credit requires **`4/4` consistency** (chance `6.25%`; pure position bias or English-fluency bias scores `0.0%`).
+    - **Construction & Validation:** Sampled `600` strictly zero-overlap native Korean 4-paragraph seeds (`0` overlap against `78,738` paragraphs across `561` prior files including `dev_untouched_v1` and sealed `untouched_v2`), authored `600/600` structurally valid quads (`0` rejections), validated all `2,400` probes blind on `Flash` split across variant pools (`99.5%` raw `4/4` pass rate), and froze exact **`500` quads (`2,000` probes, `41–42` per category, `sha256: ba3822bc85740bb0`)**. Evaluated all 5 local 12B checkpoints identically in **merged BF16 on A100-40GB** (`11.7m` total, `0` unparsed across `10,000` probes) alongside quad-disjoint 50/50 balanced **`Flash-Lite`**, **`Gemini Hydrogen (Low)`**, and **`Gemini Helium (Low)`** references (`2,000/2,000`, `0` unparsed).
+    - **A. Overall Suite B Scoreboard (`500` Quads / `2,000` Probes):**
+
+    | Model | **4/4 Cons** | Probe Acc | KO-Flip | EN-Bias | PosBias | Unparsed |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `Gemma-4-12B Base` *(A100 BF16)* | 85.6% | 95.0% | 85.8% | 3.0% | 1.6% | 0 |
+    | `Stage 1 General SFT` *(A100 BF16)* | **87.0%** | **95.6%** | **87.2%** | 2.8% | 1.2% | 0 |
+    | `Stage 2 Fantasy SFT` *(A100 BF16)* | 86.2% | 95.1% | 86.4% | 3.6% | 1.2% | 0 |
+    | `MP k=4 full` *(A100 BF16)* | 86.6% | 95.1% | 86.8% | 4.0% | 1.6% | 0 |
+    | `R5 MinEdit w=2.0` *(A100 BF16)* | 86.4% | 95.0% | 86.6% | 4.0% | 1.4% | 0 |
+    | `Flash-Lite` *(Ref, 50/50 balanced)* | 77.0% | 93.0% | 77.0% | 2.6% | 2.0% | 3 |
+    | **`Gemini Hydrogen (Low)`** *(Ref)* | **98.6%** | 99.6% | 98.6% | 0.2% | 0.0% | 0 |
+    | **`Gemini Helium (Low)`** *(Ref)* | **99.4%** | 99.8% | 99.4% | 0.4% | 0.0% | 0 |
+
+    - **B. Per-Transformation X-Ray (`4/4` Consistency % Across All 12 Categories):**
+
+    | Transformation Category *(n=41–42)* | `Base 12B` | `S1 SFT` | `MP k=4` | `Flash-Lite` | `Hydrogen (Low)` | `Helium (Low)` |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | **`kinship_substitution`** | 52.4% | 47.6% | **47.6%** | 59.5% | 100.0% | 100.0% |
+    | **`context_substitution`** | 61.0% | 63.4% | **65.9%** | 51.2% | 95.1% | 97.6% |
+    | **`idiom_literalization`** | 75.6% | **90.2%** | **78.0%** | 82.9% | 100.0% | 97.6% |
+    | `speaker_swap` | 78.6% | 83.3% | **83.3%** | 69.0% | 92.9% | 100.0% |
+    | `object_swap` | 78.6% | 83.3% | **85.7%** | 59.5% | 100.0% | 100.0% |
+    | `negation_insertion` | 88.1% | 85.7% | **88.1%** | 78.6% | 95.2% | 97.6% |
+    | `subject_swap` | 95.2% | 97.6% | 97.6% | 88.1% | 100.0% | 100.0% |
+    | `temporal_reversal` | 100.0% | 97.6% | 97.6% | 81.0% | 100.0% | 100.0% |
+    | `number_substitution` | 100.0% | 97.6% | 97.6% | 97.6% | 100.0% | 100.0% |
+    | `partial_clause_deletion` | 100.0% | 97.6% | 97.6% | 90.2% | 100.0% | 100.0% |
+    | `causal_reversal` | 100.0% | 100.0% | 100.0% | 69.0% | 100.0% | 100.0% |
+    | `modality_change` | 97.6% | 100.0% | 100.0% | 97.6% | 100.0% | 100.0% |
+
+    - **Outcome (Surgical Diagnosis Unifying Lessons #46–#48 for Phase 2):**
+      1. **Comparative A/B semantic discrimination stayed intact (`Base 85.6% → MP k=4 86.6%`, `p = 0.405` McNemar, beating `Flash-Lite` by `+9.6 pp`) while single-candidate absolute error rejection collapsed (`Lesson #47`: `60% → 28%` / `36.4% → 13.6%`):** Putting both results together proves 12B did *not* lose its underlying semantic representations — it specifically lost its **single-candidate defect-rejection boundary** (plus 3–4 sharp linguistic blind spots below).
+      2. **Four razor-sharp 12B blind spots vs. `Hydrogen` (`98.6%`) / `Helium` (`99.4%`):** While 12B is already at `97.6%–100%` on `6/12` categories, it drops sharply on **`kinship_substitution` (`47.6%` vs `100%` frontier, `-52.4 pp`!)**, **`context_substitution` (`65.9%` vs `95–98%`, `-30 pp`!)**, **`idiom_literalization` (`78.0%`, where Stage 1 General SFT jumped `75.6% → 90.2%` before Stage 2/DPO regressed `-12.2 pp`!)**, and **`speaker_swap` (`83.3%`) / `object_swap` (`85.7%`)**.
+      3. **Exact Phase 2 Training Target:** Combine **(Pillar 1) Targeted Disjoint Korean Comprehension** (`KLUE-MRC` train + disjoint kinship/hierarchy, dropped-subject context, archaic/rare vocab, and idiom-literalization drills) with **(Pillar 2) Counterbalanced Single-Candidate Bilingual Error Detection & Localization** in our matched-budget 5-arm factorial (`MP k=4` / `Replay Control` / `Arm A` / `Arm B` / `Arm C`) — then measure direct single-pass transfer on `dev_untouched_v1` and **sealed `untouched_v2`**!
 
 ---
 
@@ -736,9 +777,9 @@ python scripts/score_ood_suite.py
 
 ## 5. Next Steps to Pick Up From Here
 
-Current state: Lessons #39–#47 complete (Roadmap #1–#5, Stage 4 SVD/R5-v2, Stage 5.5 Diagnostic, Option 3 Phase 1 MQM Calibration + 5-Checkpoint Audit, and Phase 1.5A Polarity-Counterbalanced Verification + 600-Item Human-Authored Suite A + Sealed `untouched_v2` done; `402` git-tracked unit tests passing; `0` active Colab sessions). Direct-track single-pass 12B weights remain **frozen** (`MP k=4 full` = `73.94` Macro, `84.65` blind `Agy Pro` MQM on `dev_untouched_v1` vs `95.42–96.41` frontier).
+Current state: Lessons #39–#48 complete (Roadmap #1–#5, Stage 4 SVD/R5-v2, Stage 5.5 Diagnostic, Option 3 Phase 1 MQM Calibration, Phase 1.5A Counterbalanced Verification + 600-Item Human Suite A + Sealed `untouched_v2`, and Phase 1.5B 500-Quad / 2,000-Probe Suite B Contrastive Consistency done across all 5 checkpoints + exact `Hydrogen`/`Helium`/`Neon` refs; `412` git-tracked unit tests passing; `0` active Colab sessions). Direct-track single-pass 12B weights remain **frozen** (`MP k=4 full` = `73.94` Macro, `84.65` blind `Agy Pro` MQM on `dev_untouched_v1` vs `95.42–96.41` frontier).
 
-Next high-ROI milestones (driven directly by Lessons #46–#47):
-1. **Phase 1.5B — Suite B (`500` 4-Variant Minimal-Pair Contrastive Consistency Probes = `2,000` Deterministic Tests):** Build typed `ContrastiveQuad` IR across 12 semantic transformations (`KO_orig / KO_mod × (A,B) / (B,A)`, requiring `4/4` consistency — `6.25%` chance, `0%` position/fluency bias) and benchmark all 5 checkpoints + create a natural-error non-Gemini calibration set (`Qwen3` MQM + `MetricX-24-QE` / `CometKiwi`).
-2. **Option 3 / Phase 2 — 5-Arm Matched-Budget Factorial Transfer Experiment:** Train from `MP k=4 full` across `Replay Control`, `Arm A (Comprehension + Replay)`, `Arm B (Counterbalanced Verification + Replay)`, and `Arm C (Comprehension + Verification + Replay)`, then evaluate **single-pass non-thinking transfer** on `dev_untouched_v1` and **sealed `untouched_v2`** (`30` scenes / `345` paras, never opened until final eval) + `Suite A` + `Suite B`!
+Next high-ROI milestones (driven directly by Lessons #46–#48):
+1. **Option 3 / Phase 2 — 5-Arm Matched-Budget Factorial Transfer Experiment (Primary Next Run!):** Build strictly disjoint training data targeting the exact verified deficits (**Pillar 1:** `KLUE-MRC` train + disjoint Korean kinship/hierarchy [`47.6%`], dropped-subject context [`65.9%`], archaic/rare vocab [`76.0%`], and idiom-literalization [`78.0%`, recovering Stage 1's `90.2%`]; **Pillar 2:** polarity-counterbalanced single-candidate bilingual error detection & span localization reversing the `60% → 28%` / `36.4% → 13.6%` collapse), and train 4 matched-budget arms from `MP k=4 full` (`Replay Control`, `Arm A: Pillar 1 + Replay`, `Arm B: Pillar 2 + Replay`, `Arm C: Pillar 1 + Pillar 2 + Replay`). Evaluate **single-pass non-thinking transfer** on `Suite A`, `Suite B`, `dev_untouched_v1`, and **sealed `untouched_v2`** (`30` scenes / `345` paras)!
+2. **Non-Gemini Open-Weights Judge Calibration (Phase 1.5C):** Benchmark open-weights **`Qwen3` MQM** + **`MetricX-24-QE` / `CometKiwi`** alongside blind human Best-Worst Scaling on natural real-model errors across `Base 12B`, `MP k=4`, `Qwen3-14B`, and `Neon` to remove Google-family circularity from final evaluation.
 3. **Open-Weights Backbone / Teacher Shootout & Local Q4 Parity:** Benchmark `google/gemma-4-26b-a4b-it` (25.2B MoE, 4B active) and `google/gemma-4-31b-it` (30.7B dense) + evaluate **Q4_K_M / Q6_K GGUF** quantized parity on consumer 16 GB GPUs.
