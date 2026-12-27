@@ -163,6 +163,102 @@ def _split_rollout_budgets(num_rollouts: int, budgets: Sequence[int]) -> list[tu
     return schedule
 
 
+class StreamingUncertaintyRecorder:
+    """Memory-safe LogitsProcessor recording per-sequence mean log-prob and entropy.
+
+    Stores only the single previous step's log-probabilities (`[B, V]` in bfloat16/float32)
+    rather than retaining `[B, T, V]` across all decoding steps, avoiding multi-GB VRAM spikes
+    on 262k-vocab models like Gemma 4.
+    """
+
+    def __init__(
+        self,
+        *,
+        eos_ids: Sequence[int] = (),
+        pad_id: int | None = None,
+        store_bf16: bool = True,
+    ) -> None:
+        self._stop_ids: set[int] = {int(x) for x in eos_ids}
+        if pad_id is not None:
+            self._stop_ids.add(int(pad_id))
+        self._store_bf16 = bool(store_bf16)
+        self._prev_log_probs: Any = None
+        self._prev_entropy: Any = None
+        self._logp_sum: Any = None
+        self._ent_sum: Any = None
+        self._tok_cnt: Any = None
+        self._finished: Any = None
+
+    def _is_stop_mask(self, toks: Any) -> Any:
+        import torch
+
+        mask = torch.zeros_like(toks, dtype=torch.bool)
+        for sid in self._stop_ids:
+            mask |= toks == sid
+        return mask
+
+    def _accumulate_prev(self, chosen_toks: Any) -> None:
+        import torch
+
+        if self._prev_log_probs is None:
+            return
+        active = ~self._finished
+        if bool(active.any().item()):
+            lp = self._prev_log_probs.gather(1, chosen_toks.unsqueeze(1)).squeeze(1).float()
+            self._logp_sum = self._logp_sum + torch.where(active, lp, torch.zeros_like(lp))
+            self._ent_sum = self._ent_sum + torch.where(
+                active, self._prev_entropy, torch.zeros_like(self._prev_entropy)
+            )
+            self._tok_cnt = self._tok_cnt + active.float()
+        self._finished = self._finished | self._is_stop_mask(chosen_toks)
+
+    def __call__(self, input_ids: Any, scores: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+
+        bsz = scores.shape[0]
+        device = scores.device
+        if self._logp_sum is None:
+            self._logp_sum = torch.zeros((bsz,), device=device, dtype=torch.float32)
+            self._ent_sum = torch.zeros((bsz,), device=device, dtype=torch.float32)
+            self._tok_cnt = torch.zeros((bsz,), device=device, dtype=torch.float32)
+            self._finished = torch.zeros((bsz,), device=device, dtype=torch.bool)
+        else:
+            self._accumulate_prev(input_ids[:, -1])
+
+        log_probs = F.log_softmax(scores.float(), dim=-1)
+        probs = log_probs.exp()
+        # Guard 0.0 * (-inf) = NaN for masked/unused vocab slots (e.g. Gemma 4)
+        terms = torch.where(probs > 0.0, probs * log_probs, torch.zeros_like(log_probs))
+        ent = (-terms.sum(dim=-1)).clamp(min=0.0)
+        self._prev_entropy = ent
+        self._prev_log_probs = (
+            log_probs.to(torch.bfloat16) if (self._store_bf16 and scores.is_cuda) else log_probs
+        )
+        return scores
+
+    def finalize(self, final_tokens: Any) -> None:
+        """Fold in the final sampled token from `out[:, -1]` after `model.generate` exits."""
+        if self._prev_log_probs is not None:
+            self._accumulate_prev(final_tokens)
+            self._prev_log_probs = None
+            self._prev_entropy = None
+
+    def results(self) -> list[tuple[float | None, float | None]]:
+        if self._logp_sum is None:
+            return []
+        lps = self._logp_sum.detach().cpu().tolist()
+        ents = self._ent_sum.detach().cpu().tolist()
+        cnts = self._tok_cnt.detach().cpu().tolist()
+        out: list[tuple[float | None, float | None]] = []
+        for lp, ent, cnt in zip(lps, ents, cnts):
+            if cnt <= 0.0:
+                out.append((None, None))
+            else:
+                out.append((round(lp / cnt, 5), round(ent / cnt, 5)))
+        return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate K on-policy rollouts per prompt on Colab GPU.")
     parser.add_argument("--model", default="Qwen/Qwen3-8B")
@@ -203,6 +299,11 @@ def main(argv: list[str] | None = None) -> int:
         default="all",
         help="Apply repetition penalty to prompt+generated tokens ('all') or generated tokens only ('generated').",
     )
+    parser.add_argument(
+        "--record-logprobs",
+        action="store_true",
+        help="Record per-rollout mean_logprob and mean_entropy via streaming LogitsProcessor.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--revision", default=None)
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -236,17 +337,24 @@ def main(argv: list[str] | None = None) -> int:
             score = torch.where(score < 0, score * self.penalty, score / self.penalty)
             return scores.scatter(1, gen_ids, score)
 
-    def _build_rep_kwargs(prompt_width: int) -> dict[str, Any]:
-        if args.repetition_penalty == 1.0:
-            return {"repetition_penalty": 1.0}
-        if args.rep_penalty_scope == "generated":
-            return {
-                "repetition_penalty": 1.0,
-                "logits_processor": LogitsProcessorList(
-                    [_GeneratedOnlyRepetitionPenalty(args.repetition_penalty, prompt_width)]
-                ),
-            }
-        return {"repetition_penalty": args.repetition_penalty}
+    def _build_gen_processors(
+        prompt_width: int,
+        *,
+        record_uncertainty: bool = False,
+    ) -> tuple[dict[str, Any], StreamingUncertaintyRecorder | None]:
+        procs: list[Any] = []
+        recorder: StreamingUncertaintyRecorder | None = None
+        if record_uncertainty:
+            recorder = StreamingUncertaintyRecorder(eos_ids=eos_ids, pad_id=pad_id)
+            procs.append(recorder)
+        if args.repetition_penalty != 1.0 and args.rep_penalty_scope == "generated":
+            procs.append(_GeneratedOnlyRepetitionPenalty(args.repetition_penalty, prompt_width))
+            kwargs: dict[str, Any] = {"repetition_penalty": 1.0}
+        else:
+            kwargs = {"repetition_penalty": args.repetition_penalty}
+        if procs:
+            kwargs["logits_processor"] = LogitsProcessorList(procs)
+        return kwargs, recorder
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required for DPO rollout generation")
@@ -415,6 +523,9 @@ def main(argv: list[str] | None = None) -> int:
                     "attention_mask": torch.tensor(attn_masks, device=model.device, dtype=torch.long),
                 }
                 batch_prompt_width = batch_inputs["input_ids"].shape[1]
+                gen_kwargs, recorder = _build_gen_processors(
+                    batch_prompt_width, record_uncertainty=args.record_logprobs
+                )
                 try:
                     with torch.no_grad():
                         out = model.generate(
@@ -422,7 +533,7 @@ def main(argv: list[str] | None = None) -> int:
                             max_new_tokens=args.max_new_tokens,
                             num_return_sequences=args.num_rollouts,
                             eos_token_id=eos_stop,
-                            **_build_rep_kwargs(batch_prompt_width),
+                            **gen_kwargs,
                             **sample_kwargs,
                         )
                 except RuntimeError as exc:
@@ -436,20 +547,28 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     continue
 
+                unc_list: list[tuple[float | None, float | None]] = []
+                if recorder is not None:
+                    if out.shape[1] > batch_prompt_width:
+                        recorder.finalize(out[:, -1])
+                    unc_list = recorder.results()
+
                 for b_i, (p_idx, row, ctx, domain, _prompt_ids_list) in enumerate(batch_items):
                     rollouts = []
                     base_row = b_i * args.num_rollouts
                     for r_i in range(args.num_rollouts):
-                        ans_ids = out[base_row + r_i][batch_prompt_width:].tolist()
-                        rollouts.append(
-                            {
-                                "raw_answer": tokenizer.decode(ans_ids, skip_special_tokens=True),
-                                "reasoning": "",
-                                "think_tokens": None,
-                                "forced_close": False,
-                                "budget": 0,
-                            }
-                        )
+                        seq_idx = base_row + r_i
+                        ans_ids = out[seq_idx][batch_prompt_width:].tolist()
+                        rec_item: dict[str, Any] = {
+                            "raw_answer": tokenizer.decode(ans_ids, skip_special_tokens=True),
+                            "reasoning": "",
+                            "think_tokens": None,
+                            "forced_close": False,
+                            "budget": 0,
+                        }
+                        if seq_idx < len(unc_list):
+                            rec_item["mean_logprob"], rec_item["mean_entropy"] = unc_list[seq_idx]
+                        rollouts.append(rec_item)
                     record = {
                         **row,
                         "domain": domain,
@@ -487,13 +606,14 @@ def main(argv: list[str] | None = None) -> int:
                     meta_items: list[tuple[str, int, bool, int]] = []
 
                     for budget, k_cnt in budget_schedule:
+                        p1_kwargs, _ = _build_gen_processors(prompt_len, record_uncertainty=False)
                         with torch.no_grad():
                             out1 = model.generate(
                                 **inputs,
                                 max_new_tokens=budget,
                                 num_return_sequences=k_cnt,
                                 eos_token_id=phase1_eos,
-                                **_build_rep_kwargs(prompt_len),
+                                **p1_kwargs,
                                 **sample_kwargs,
                             )
                         for r_i in range(out1.shape[0]):
@@ -514,48 +634,66 @@ def main(argv: list[str] | None = None) -> int:
                         "attention_mask": torch.tensor(attn_masks, device=model.device, dtype=torch.long),
                     }
                     batch_prompt_width = ans_batch["input_ids"].shape[1]
+                    p2_kwargs, p2_recorder = _build_gen_processors(
+                        batch_prompt_width, record_uncertainty=args.record_logprobs
+                    )
                     with torch.no_grad():
                         out2 = model.generate(
                             **ans_batch,
                             max_new_tokens=args.max_new_tokens,
                             eos_token_id=eos_stop,
-                            **_build_rep_kwargs(batch_prompt_width),
+                            **p2_kwargs,
                             **sample_kwargs,
                         )
+                    p2_unc: list[tuple[float | None, float | None]] = []
+                    if p2_recorder is not None:
+                        if out2.shape[1] > batch_prompt_width:
+                            p2_recorder.finalize(out2[:, -1])
+                        p2_unc = p2_recorder.results()
                     for r_i, (reason_text, think_tok, forced_close, budget) in enumerate(meta_items):
                         ans_ids = out2[r_i][batch_prompt_width:].tolist()
                         raw_answer = tokenizer.decode(ans_ids, skip_special_tokens=True)
-                        rollouts.append(
-                            {
-                                "raw_answer": raw_answer,
-                                "reasoning": reason_text,
-                                "think_tokens": think_tok,
-                                "forced_close": forced_close,
-                                "budget": budget,
-                            }
-                        )
+                        rec_item = {
+                            "raw_answer": raw_answer,
+                            "reasoning": reason_text,
+                            "think_tokens": think_tok,
+                            "forced_close": forced_close,
+                            "budget": budget,
+                        }
+                        if r_i < len(p2_unc):
+                            rec_item["mean_logprob"], rec_item["mean_entropy"] = p2_unc[r_i]
+                        rollouts.append(rec_item)
                 else:
                     for batch_k in _plan_rollout_batches(args.num_rollouts, args.max_batch_size):
+                        s_kwargs, s_recorder = _build_gen_processors(
+                            prompt_len, record_uncertainty=args.record_logprobs
+                        )
                         with torch.no_grad():
                             out = model.generate(
                                 **inputs,
                                 max_new_tokens=args.max_new_tokens,
                                 num_return_sequences=batch_k,
                                 eos_token_id=eos_stop,
-                                **_build_rep_kwargs(prompt_len),
+                                **s_kwargs,
                                 **sample_kwargs,
                             )
+                        s_unc: list[tuple[float | None, float | None]] = []
+                        if s_recorder is not None:
+                            if out.shape[1] > prompt_len:
+                                s_recorder.finalize(out[:, -1])
+                            s_unc = s_recorder.results()
                         for r_i in range(out.shape[0]):
                             ans_ids = out[r_i][prompt_len:].tolist()
-                            rollouts.append(
-                                {
-                                    "raw_answer": tokenizer.decode(ans_ids, skip_special_tokens=True),
-                                    "reasoning": "",
-                                    "think_tokens": None,
-                                    "forced_close": False,
-                                    "budget": 0,
-                                }
-                            )
+                            rec_item = {
+                                "raw_answer": tokenizer.decode(ans_ids, skip_special_tokens=True),
+                                "reasoning": "",
+                                "think_tokens": None,
+                                "forced_close": False,
+                                "budget": 0,
+                            }
+                            if r_i < len(s_unc):
+                                rec_item["mean_logprob"], rec_item["mean_entropy"] = s_unc[r_i]
+                            rollouts.append(rec_item)
 
                 record = {
                     **row,
