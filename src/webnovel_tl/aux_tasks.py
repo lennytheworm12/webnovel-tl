@@ -18,17 +18,24 @@ class AuxTaskType(str, Enum):
     WORD_SENSE_IDIOM = "word_sense_idiom"
     CLAUSE_NEGATION = "clause_negation"
     BILINGUAL_CONTRADICTION = "bilingual_contradiction"
+    # Suite A: 100% human-authored Korean comprehension benchmarks (zero LLM authorship)
+    HAERAE_READING = "haerae_reading"
+    HAERAE_WSD = "haerae_wsd"
+    HAERAE_RARE_WORDS = "haerae_rare_words"
+    KLUE_NLI = "klue_nli"
 
 
 VALID_MCQ_LABELS = ("A", "B", "C", "D")
+ALL_MCQ_LABELS = ("A", "B", "C", "D", "E")
 VALID_YN_LABELS = ("YES", "NO")
+VALID_POLARITIES = ("faithful", "error")
 
 _MCQ_EXPLICIT_RE = re.compile(
-    r"(?:answer|choice|option|정답)\s*[:=\-]?\s*\(?([A-D])\)?(?:\b|[\.\)])",
+    r"(?:answer|choice|option|정답)\s*[:=\-]?\s*\(?([A-E])\)?(?:\b|[\.\)])",
     re.IGNORECASE,
 )
-_MCQ_LEADING_RE = re.compile(r"^\s*\(?([A-D])\)?(?:\b|[\.\):])", re.IGNORECASE)
-_MCQ_STANDALONE_RE = re.compile(r"\b([A-D])\b", re.IGNORECASE)
+_MCQ_LEADING_RE = re.compile(r"^\s*\(?([A-E])\)?(?:\b|[\.\):])", re.IGNORECASE)
+_MCQ_STANDALONE_RE = re.compile(r"\b([A-E])\b", re.IGNORECASE)
 
 _YN_EXPLICIT_RE = re.compile(
     r"(?:answer|verdict|faithful|정답)\s*[:=\-]?\s*(YES|NO)\b",
@@ -51,6 +58,7 @@ class VerifiableAuxItem:
     choices: Mapping[str, str]  # {"A": "...", "B": "..."} for MCQ, or {"YES": "...", "NO": "..."} for binary
     answer: str  # "A".."D" or "YES"/"NO"
     candidate_english: str = ""  # populated for BILINGUAL_CONTRADICTION
+    question_polarity: str = "faithful"  # "faithful" (YES=clean) or "error" (YES=defect) for BILINGUAL_CONTRADICTION
     linked_case_id: str = ""
     linked_chunk_index: int | None = None
     linked_mpk4_error: bool | None = None  # True if MP k=4 actually mistranslated this target!
@@ -67,6 +75,7 @@ class VerifiableAuxItem:
             "choices": dict(self.choices),
             "answer": self.answer,
             "candidate_english": self.candidate_english,
+            "question_polarity": self.question_polarity,
             "linked_case_id": self.linked_case_id,
             "linked_chunk_index": self.linked_chunk_index,
             "linked_mpk4_error": self.linked_mpk4_error,
@@ -87,6 +96,7 @@ class VerifiableAuxItem:
             choices={str(k).strip().upper(): str(v).strip() for k, v in dict(data["choices"]).items()},
             answer=str(data["answer"]).strip().upper(),
             candidate_english=str(data.get("candidate_english", "")).strip(),
+            question_polarity=str(data.get("question_polarity", "faithful")).strip().lower(),
             linked_case_id=str(data.get("linked_case_id", "")),
             linked_chunk_index=None if raw_cidx is None else int(raw_cidx),
             linked_mpk4_error=None if raw_err is None else bool(raw_err),
@@ -113,13 +123,17 @@ def verify_aux_item(item: VerifiableAuxItem) -> list[str]:
             errors.append(f"BILINGUAL_CONTRADICTION must have YES/NO choices, got {sorted(item.choices)}")
         if item.answer not in VALID_YN_LABELS:
             errors.append(f"answer must be YES or NO, got {item.answer!r}")
+        if item.question_polarity not in VALID_POLARITIES:
+            errors.append(f"question_polarity must be one of {VALID_POLARITIES}, got {item.question_polarity!r}")
         if not item.candidate_english.strip():
             errors.append("BILINGUAL_CONTRADICTION requires non-empty candidate_english")
     else:
-        if set(item.choices.keys()) != set(VALID_MCQ_LABELS):
-            errors.append(f"MCQ task must have A/B/C/D choices, got {sorted(item.choices)}")
-        if item.answer not in VALID_MCQ_LABELS:
-            errors.append(f"MCQ answer must be in A..D, got {item.answer!r}")
+        n_choices = len(item.choices)
+        expected_keys = ALL_MCQ_LABELS[:n_choices]
+        if n_choices < 3 or n_choices > 5 or set(item.choices.keys()) != set(expected_keys):
+            errors.append(f"MCQ task must have contiguous A..C/D/E choices, got {sorted(item.choices)}")
+        if item.answer not in item.choices:
+            errors.append(f"MCQ answer must be one of {sorted(item.choices)}, got {item.answer!r}")
         vals = [v.strip().lower() for v in item.choices.values()]
         if any(not v for v in vals):
             errors.append("MCQ choices must all be non-empty")
@@ -160,15 +174,25 @@ def build_aux_task_messages(item: VerifiableAuxItem) -> tuple[str, str]:
     passage_block = "\n".join(passage_lines)
 
     if item.task_type == AuxTaskType.BILINGUAL_CONTRADICTION:
-        sys_prompt = (
-            "You are a precise Korean-to-English translation faithfulness verifier.\n"
-            "Read the Korean passage and the candidate English translation for the target paragraph.\n"
-            "Answer YES if the candidate translation is semantically faithful (correct subject/speaker, "
-            "polarity, idiom/word sense, and no major omissions or invented facts).\n"
-            "Answer NO if it contains a mistranslation, swapped subject/pronoun, polarity flip, "
-            "hallucinated detail, or significant omission.\n"
-            "Reply with ONLY one word: YES or NO."
-        )
+        if item.question_polarity == "error":
+            sys_prompt = (
+                "You are a precise Korean-to-English translation error detector.\n"
+                "Read the Korean passage and the candidate English translation for the target paragraph.\n"
+                "Answer YES if the candidate translation contains ANY semantic error (mistranslation, "
+                "swapped subject/pronoun/speaker, polarity flip, hallucinated detail, or significant omission).\n"
+                "Answer NO if the candidate translation is semantically faithful with no meaningful semantic defects.\n"
+                "Reply with ONLY one word: YES or NO."
+            )
+        else:
+            sys_prompt = (
+                "You are a precise Korean-to-English translation faithfulness verifier.\n"
+                "Read the Korean passage and the candidate English translation for the target paragraph.\n"
+                "Answer YES if the candidate translation is semantically faithful (correct subject/speaker, "
+                "polarity, idiom/word sense, and no major omissions or invented facts).\n"
+                "Answer NO if it contains a mistranslation, swapped subject/pronoun, polarity flip, "
+                "hallucinated detail, or significant omission.\n"
+                "Reply with ONLY one word: YES or NO."
+            )
         usr_prompt = (
             f"Korean Passage:\n{passage_block}\n\n"
             f"Target Paragraph: [{item.target_paragraph_index}]\n"
@@ -179,20 +203,184 @@ def build_aux_task_messages(item: VerifiableAuxItem) -> tuple[str, str]:
         )
         return sys_prompt, usr_prompt
 
+    ordered_keys = [k for k in ALL_MCQ_LABELS if k in item.choices]
+    letters_csv = ", ".join(ordered_keys[:-1]) + f", or {ordered_keys[-1]}"
+
+    if item.task_type in (
+        AuxTaskType.HAERAE_READING,
+        AuxTaskType.HAERAE_WSD,
+        AuxTaskType.HAERAE_RARE_WORDS,
+        AuxTaskType.KLUE_NLI,
+    ):
+        sys_prompt = (
+            "You are an expert Korean language comprehension analyst.\n"
+            f"Read the Korean prompt and options carefully and select the single best option ({letters_csv}).\n"
+            f"Reply with ONLY the single option letter: {letters_csv}."
+        )
+        opt_lines = [f"({k}) {item.choices[k]}" for k in ordered_keys]
+        context_block = "\n".join(item.korean_passage)
+        usr_prompt = (
+            f"{context_block}\n\n"
+            f"질문: {item.question}\n\n"
+            + "\n".join(opt_lines)
+            + f"\n\nReply with ONLY one letter ({letters_csv})."
+        )
+        return sys_prompt, usr_prompt
+
     sys_prompt = (
         "You are an expert Korean reading-comprehension and literary analyst.\n"
-        "Read the Korean passage carefully and select the single best option (A, B, C, or D).\n"
-        "Reply with ONLY the single option letter: A, B, C, or D."
+        f"Read the Korean passage carefully and select the single best option ({letters_csv}).\n"
+        f"Reply with ONLY the single option letter: {letters_csv}."
     )
-    opt_lines = [f"{k}. {item.choices[k]}" for k in VALID_MCQ_LABELS]
+    opt_lines = [f"{k}. {item.choices[k]}" for k in ordered_keys]
     usr_prompt = (
         f"Korean Passage:\n{passage_block}\n\n"
         f"Focus Paragraph: [{item.target_paragraph_index}]\n"
         f"Question: {item.question}\n\n"
         + "\n".join(opt_lines)
-        + "\n\nReply with ONLY one letter (A, B, C, or D)."
+        + f"\n\nReply with ONLY one letter ({letters_csv})."
     )
     return sys_prompt, usr_prompt
+
+
+def make_polarity_reversed_items(items: Sequence[VerifiableAuxItem]) -> list[VerifiableAuxItem]:
+    """Create error-polarity ('Does this contain a semantic error?') mirrors of BILINGUAL_CONTRADICTION items."""
+    out: list[VerifiableAuxItem] = []
+    for it in items:
+        if it.task_type != AuxTaskType.BILINGUAL_CONTRADICTION:
+            continue
+        assert_valid_aux_item(it)
+        if it.question_polarity == "faithful":
+            new_pol = "error"
+            new_ans = "NO" if it.answer == "YES" else "YES"
+            new_q = (
+                f"Does the candidate English translation of Korean paragraph [{it.target_paragraph_index}] "
+                "contain a semantic error (mistranslation, swapped subject/speaker, polarity flip, "
+                "hallucinated detail, or significant omission)?"
+            )
+            new_choices = {"YES": "Contains semantic defect", "NO": "Semantically faithful"}
+        else:
+            new_pol = "faithful"
+            new_ans = "NO" if it.answer == "YES" else "YES"
+            new_q = (
+                f"Is the candidate English translation semantically faithful to Korean paragraph "
+                f"[{it.target_paragraph_index}]?"
+            )
+            new_choices = {"YES": "Semantically faithful", "NO": "Contains semantic defect"}
+        out.append(
+            VerifiableAuxItem(
+                item_id=f"{it.item_id}__pol_{new_pol}",
+                task_type=it.task_type,
+                domain=it.domain,
+                korean_passage=it.korean_passage,
+                target_paragraph_index=it.target_paragraph_index,
+                question=new_q,
+                choices=new_choices,
+                answer=new_ans,
+                candidate_english=it.candidate_english,
+                question_polarity=new_pol,
+                linked_case_id=it.linked_case_id,
+                linked_chunk_index=it.linked_chunk_index,
+                linked_mpk4_error=it.linked_mpk4_error,
+                notes=it.notes,
+            )
+        )
+    return out
+
+
+def score_counterbalanced_contradictions(
+    faithful_items: Sequence[VerifiableAuxItem],
+    raw_faithful: Mapping[str, str],
+    error_items: Sequence[VerifiableAuxItem],
+    raw_error: Mapping[str, str],
+) -> dict[str, Any]:
+    """Pair faithful-worded and error-worded judgments to separate real verification from YES/NO bias."""
+    err_by_base: dict[str, VerifiableAuxItem] = {}
+    for eit in error_items:
+        base_id = eit.item_id.split("__pol_", 1)[0]
+        err_by_base[base_id] = eit
+
+    total = 0
+    both_correct = 0
+    yes_bias = 0  # answered YES to BOTH "is faithful?" AND "has error?"
+    no_bias = 0   # answered NO to BOTH
+    both_wrong = 0
+    unparsed_any = 0
+
+    err_total = err_both_ok = err_f_ok = err_e_ok = 0
+    cln_total = cln_both_ok = cln_f_ok = cln_e_ok = 0
+    self_err_total = self_err_both_ok = self_err_f_ok = self_err_e_ok = 0
+
+    for fit in faithful_items:
+        if fit.task_type != AuxTaskType.BILINGUAL_CONTRADICTION:
+            continue
+        eit = err_by_base.get(fit.item_id)
+        if eit is None:
+            continue
+        pf = parse_aux_answer(raw_faithful.get(fit.item_id, ""), fit.task_type)
+        pe = parse_aux_answer(raw_error.get(eit.item_id, ""), eit.task_type)
+        total += 1
+        if pf is None or pe is None:
+            unparsed_any += 1
+            continue
+
+        f_ok = pf == fit.answer
+        e_ok = pe == eit.answer
+        if f_ok and e_ok:
+            both_correct += 1
+        elif pf == "YES" and pe == "YES":
+            yes_bias += 1
+        elif pf == "NO" and pe == "NO":
+            no_bias += 1
+        else:
+            both_wrong += 1
+
+        is_defect = fit.answer == "NO"  # faithful-worded gold NO == actual semantic defect
+        if is_defect:
+            err_total += 1
+            err_f_ok += int(f_ok)
+            err_e_ok += int(e_ok)
+            err_both_ok += int(f_ok and e_ok)
+            if fit.linked_mpk4_error is True:
+                self_err_total += 1
+                self_err_f_ok += int(f_ok)
+                self_err_e_ok += int(e_ok)
+                self_err_both_ok += int(f_ok and e_ok)
+        else:
+            cln_total += 1
+            cln_f_ok += int(f_ok)
+            cln_e_ok += int(e_ok)
+            cln_both_ok += int(f_ok and e_ok)
+
+    def _pct(num: int, den: int) -> float:
+        return round(100.0 * num / max(1, den), 1)
+
+    return {
+        "n_pairs": total,
+        "unparsed_pairs": unparsed_any,
+        "consistent_2of2_acc_pct": _pct(both_correct, total),
+        "yes_bias_rate_pct": _pct(yes_bias, total),
+        "no_bias_rate_pct": _pct(no_bias, total),
+        "inverted_both_wrong_pct": _pct(both_wrong, total),
+        "defect_items": {
+            "n": err_total,
+            "faithful_wording_recall_pct": _pct(err_f_ok, err_total),
+            "error_wording_recall_pct": _pct(err_e_ok, err_total),
+            "consistent_2of2_recall_pct": _pct(err_both_ok, err_total),
+        },
+        "clean_items": {
+            "n": cln_total,
+            "faithful_wording_spec_pct": _pct(cln_f_ok, cln_total),
+            "error_wording_spec_pct": _pct(cln_e_ok, cln_total),
+            "consistent_2of2_spec_pct": _pct(cln_both_ok, cln_total),
+        },
+        "mpk4_self_error_items": {
+            "n": self_err_total,
+            "faithful_wording_recall_pct": _pct(self_err_f_ok, self_err_total),
+            "error_wording_recall_pct": _pct(self_err_e_ok, self_err_total),
+            "consistent_2of2_recall_pct": _pct(self_err_both_ok, self_err_total),
+        },
+    }
 
 
 def parse_aux_answer(raw_text: str, task_type: AuxTaskType) -> str | None:
@@ -254,14 +442,16 @@ def score_aux_predictions(
             bucket["unparsed"] += 1
 
         if it.task_type == AuxTaskType.BILINGUAL_CONTRADICTION and pred is not None:
-            # Positive class = "NO" (error detected!) so recall/precision measure error catching
-            if it.answer == "NO" and pred == "NO":
+            # Positive class = actual semantic defect (NO under faithful polarity, YES under error polarity)
+            err_label = "YES" if it.question_polarity == "error" else "NO"
+            clean_label = "NO" if it.question_polarity == "error" else "YES"
+            if it.answer == err_label and pred == err_label:
                 yn_tp += 1
-            elif it.answer == "YES" and pred == "YES":
+            elif it.answer == clean_label and pred == clean_label:
                 yn_tn += 1
-            elif it.answer == "YES" and pred == "NO":
+            elif it.answer == clean_label and pred == err_label:
                 yn_fp += 1
-            elif it.answer == "NO" and pred == "YES":
+            elif it.answer == err_label and pred == clean_label:
                 yn_fn += 1
 
         if it.linked_mpk4_error is True:

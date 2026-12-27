@@ -196,3 +196,117 @@ def test_eval_aux_tasks_colab_prompt_rendering():
     assert mod._should_add_special_tokens(rendered, "<bos>") is False
     groups = mod._group_indices_by_length([10, 50, 20, 40], batch_size=2)
     assert len(groups) == 2 and sum(len(g) for g in groups) == 4
+
+
+def test_polarity_counterbalance_and_suite_a_mcq():
+    from webnovel_tl.aux_tasks import (
+        make_polarity_reversed_items,
+        score_counterbalanced_contradictions,
+    )
+
+    # 1. Polarity-reversed bilingual contradiction catches YES-bias cleanly
+    f_err = VerifiableAuxItem(
+        item_id="c_err",
+        task_type=AuxTaskType.BILINGUAL_CONTRADICTION,
+        domain="dialogue",
+        korean_passage=("남편이 쉴 때 같이 산책해요.",),
+        target_paragraph_index=1,
+        question="Is the translation faithful?",
+        choices={"YES": "Faithful", "NO": "Defect"},
+        answer="NO",
+        candidate_english="When I rest, we walk.",
+        linked_mpk4_error=True,
+    )
+    f_cln = VerifiableAuxItem(
+        item_id="c_cln",
+        task_type=AuxTaskType.BILINGUAL_CONTRADICTION,
+        domain="dialogue",
+        korean_passage=("남편이 쉴 때 같이 산책해요.",),
+        target_paragraph_index=1,
+        question="Is the translation faithful?",
+        choices={"YES": "Faithful", "NO": "Defect"},
+        answer="YES",
+        candidate_english="When my husband rests, we walk.",
+        linked_mpk4_error=False,
+    )
+    rev = make_polarity_reversed_items([f_err, f_cln])
+    assert len(rev) == 2
+    assert rev[0].question_polarity == "error" and rev[0].answer == "YES"
+    assert rev[1].question_polarity == "error" and rev[1].answer == "NO"
+
+    # Pure YES-bias model says YES to every question -> 0% consistent 2/2, 100% yes_bias!
+    cb_yes = score_counterbalanced_contradictions(
+        [f_err, f_cln],
+        {"c_err": "YES", "c_cln": "YES"},
+        rev,
+        {rev[0].item_id: "YES", rev[1].item_id: "YES"},
+    )
+    assert cb_yes["consistent_2of2_acc_pct"] == 0.0
+    assert cb_yes["yes_bias_rate_pct"] == 100.0
+    assert cb_yes["defect_items"]["consistent_2of2_recall_pct"] == 0.0
+
+    # True discriminator gets 100% consistent 2/2!
+    cb_ok = score_counterbalanced_contradictions(
+        [f_err, f_cln],
+        {"c_err": "NO", "c_cln": "YES"},
+        rev,
+        {rev[0].item_id: "YES", rev[1].item_id: "NO"},
+    )
+    assert cb_ok["consistent_2of2_acc_pct"] == 100.0
+    assert cb_ok["yes_bias_rate_pct"] == 0.0
+    assert cb_ok["mpk4_self_error_items"]["consistent_2of2_recall_pct"] == 100.0
+
+    # 2. 5-way HAERAE and 3-way KLUE-NLI items validate & parse A..E cleanly
+    haerae = VerifiableAuxItem(
+        item_id="hr_1",
+        task_type=AuxTaskType.HAERAE_READING,
+        domain="haerae",
+        korean_passage=("짧은 한국어 지문입니다.",),
+        target_paragraph_index=1,
+        question="가장 적절한 것은?",
+        choices={"A": "가", "B": "나", "C": "다", "D": "라", "E": "마"},
+        answer="E",
+    )
+    nli = VerifiableAuxItem(
+        item_id="nli_1",
+        task_type=AuxTaskType.KLUE_NLI,
+        domain="klue_nli",
+        korean_passage=("전제: 비가 온다.\n가설: 날씨가 맑다.",),
+        target_paragraph_index=1,
+        question="전제와 가설의 관계는?",
+        choices={"A": "함의 (Entailment)", "B": "중립 (Neutral)", "C": "모순 (Contradiction)"},
+        answer="C",
+    )
+    for it in (haerae, nli):
+        assert verify_aux_item(it) == []
+        sys_p, usr_p = build_aux_task_messages(it)
+        assert "(A)" in usr_p and sys_p
+    assert parse_aux_answer("(E)", AuxTaskType.HAERAE_READING) == "E"
+    assert parse_aux_answer("정답: C", AuxTaskType.KLUE_NLI) == "C"
+
+
+def test_build_phase15_parsers():
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import build_phase15_eval as b15
+
+    hr_row = {
+        "query": "다음 지문을 읽고 답하시오.\n### 질문:\n주제는?\n### 선택지:\n(A) 가\n(B) 나\n(C) 다\n(D) 라\n(E) 마\n### 정답:",
+        "options": "['가', '나', '다', '라', '마']",
+        "answer": "(D)",
+    }
+    it_hr = b15.parse_haerae_row(hr_row, item_id="hr_t1", task_type=AuxTaskType.HAERAE_READING, domain="haerae")
+    assert it_hr is not None
+    assert it_hr.answer == "D"
+    assert "### 선택지" not in it_hr.korean_passage[0]
+    assert set(it_hr.choices.keys()) == {"A", "B", "C", "D", "E"}
+
+    nli_row = {"guid": "g1", "source": "news", "premise": "비가 온다.", "hypothesis": "맑다.", "label": 2}
+    it_nli = b15.parse_klue_nli_row(nli_row, item_id="nli_t1")
+    assert it_nli is not None
+    assert it_nli.answer == "C"
+    assert it_nli.task_type == AuxTaskType.KLUE_NLI
