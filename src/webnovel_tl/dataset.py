@@ -80,9 +80,12 @@ class FilterConfig:
     reject_stage_cues: bool = True
 
 
+VALID_SFT_TASK_KINDS: frozenset[str] = frozenset({"translation", "auxiliary"})
+
+
 @dataclass(frozen=True)
 class SFTExample:
-    """Verified supervised fine-tuning chat example with numbered assistant targets."""
+    """Verified supervised fine-tuning chat example (numbered translation or auxiliary task)."""
 
     example_id: str
     source: str
@@ -92,6 +95,7 @@ class SFTExample:
     paragraph_count: int
     active_glossary_count: int
     reasoning: str = ""
+    task_kind: str = "translation"
 
 
 def format_thinking_assistant_target(
@@ -180,30 +184,36 @@ def verify_sft_example(ex: SFTExample) -> list[str]:
         violations.append("user_prompt must be non-empty")
     if not ex.assistant_response.strip():
         violations.append("assistant_response must be non-empty")
-    if ex.paragraph_count < 1:
-        violations.append(f"paragraph_count must be >= 1, got {ex.paragraph_count}")
+    if ex.task_kind not in VALID_SFT_TASK_KINDS:
+        violations.append(f"task_kind must be one of {sorted(VALID_SFT_TASK_KINDS)}, got {ex.task_kind!r}")
     if ex.active_glossary_count < 0:
         violations.append(
             f"active_glossary_count must be >= 0, got {ex.active_glossary_count}"
         )
 
-    texts_to_check = [ex.assistant_response]
-    if ex.paragraph_count >= 1 and ex.assistant_response.strip():
-        parsed, warnings = parse_numbered_translation(
-            ex.assistant_response, ex.paragraph_count
-        )
-        if warnings:
-            violations.append(f"assistant_response numbering drift: {warnings[0]}")
-        if any(not item.strip() for item in parsed):
-            violations.append("assistant_response contains empty numbered segment(s)")
-        texts_to_check = list(parsed)
+    if ex.task_kind == "auxiliary":
+        if ex.paragraph_count < 0:
+            violations.append(f"auxiliary paragraph_count must be >= 0, got {ex.paragraph_count}")
+    else:
+        if ex.paragraph_count < 1:
+            violations.append(f"paragraph_count must be >= 1, got {ex.paragraph_count}")
+        texts_to_check = [ex.assistant_response]
+        if ex.paragraph_count >= 1 and ex.assistant_response.strip():
+            parsed, warnings = parse_numbered_translation(
+                ex.assistant_response, ex.paragraph_count
+            )
+            if warnings:
+                violations.append(f"assistant_response numbering drift: {warnings[0]}")
+            if any(not item.strip() for item in parsed):
+                violations.append("assistant_response contains empty numbered segment(s)")
+            texts_to_check = list(parsed)
 
-    if any(detect_untranslated_cjk(t) for t in texts_to_check):
-        violations.append("assistant_response contains untranslated CJK/Hangul characters")
-    if any(detect_literal_sfx(t) for t in texts_to_check):
-        violations.append("assistant_response contains literal standalone SFX")
-    if any(detect_dangling_conjunction(t) for t in texts_to_check):
-        violations.append("assistant_response contains dangling conjunction")
+        if any(detect_untranslated_cjk(t) for t in texts_to_check):
+            violations.append("assistant_response contains untranslated CJK/Hangul characters")
+        if any(detect_literal_sfx(t) for t in texts_to_check):
+            violations.append("assistant_response contains literal standalone SFX")
+        if any(detect_dangling_conjunction(t) for t in texts_to_check):
+            violations.append("assistant_response contains dangling conjunction")
 
     if ex.reasoning:
         cleaned_reasoning = ex.reasoning.strip()
@@ -240,6 +250,8 @@ def dump_sft_jsonl(examples: Sequence[SFTExample]) -> str:
         }
         if ex.reasoning:
             record["reasoning"] = ex.reasoning
+        if ex.task_kind != "translation":
+            record["task_kind"] = ex.task_kind
         lines.append(json.dumps(record, ensure_ascii=False, sort_keys=True))
     return ("\n".join(lines) + "\n") if lines else ""
 
@@ -274,6 +286,9 @@ def load_sft_jsonl(text: str) -> tuple[SFTExample, ...]:
         raw_reasoning = obj.get("reasoning", "")
         if not isinstance(raw_reasoning, str):
             raise ValueError(f"Line {line_no}: field 'reasoning' must be a string")
+        raw_task_kind = obj.get("task_kind", "translation")
+        if not isinstance(raw_task_kind, str):
+            raise ValueError(f"Line {line_no}: field 'task_kind' must be a string")
 
         ex = SFTExample(
             example_id=_require_str(obj, "example_id", line_no),
@@ -284,6 +299,7 @@ def load_sft_jsonl(text: str) -> tuple[SFTExample, ...]:
             paragraph_count=_require_int(obj, "paragraph_count", line_no),
             active_glossary_count=_require_int(obj, "active_glossary_count", line_no),
             reasoning=raw_reasoning,
+            task_kind=raw_task_kind,
         )
         assert_valid_sft_example(ex)
         examples.append(ex)

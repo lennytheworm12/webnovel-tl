@@ -310,3 +310,34 @@ def test_build_phase15_parsers():
     assert it_nli is not None
     assert it_nli.answer == "C"
     assert it_nli.task_type == AuxTaskType.KLUE_NLI
+
+
+def test_auxiliary_sft_example_roundtrip():
+    from webnovel_tl.dataset import SFTExample, dump_sft_jsonl, load_sft_jsonl, verify_sft_example
+
+    aux_ex = SFTExample(
+        example_id="p2_aux_001",
+        source="phase2_pillar2_verif",
+        system_prompt="You are a Korean-to-English error detector.",
+        user_prompt="Korean: 남편이 쉴 때\nEnglish: When I rest",
+        assistant_response="Verdict: YES\nDefect: subject_swap | Source: 남편이 -> Swapped husband with narrator.",
+        paragraph_count=0,
+        active_glossary_count=0,
+        task_kind="auxiliary",
+    )
+    assert verify_sft_example(aux_ex) == []
+    loaded = load_sft_jsonl(dump_sft_jsonl([aux_ex]))
+    assert loaded == (aux_ex,)
+
+    # Translation examples still reject unnumbered Hangul responses as before
+    bad_tr = SFTExample(
+        example_id="bad_tr_001",
+        source="test",
+        system_prompt="Translate.",
+        user_prompt="[1] 안녕",
+        assistant_response="안녕",
+        paragraph_count=1,
+        active_glossary_count=0,
+        task_kind="translation",
+    )
+    assert verify_sft_example(bad_tr)
