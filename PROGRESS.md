@@ -1,6 +1,6 @@
 # PROGRESS.md — Live Shared Project State & Task Coordination
 
-**Last Updated (UTC):** `2026-12-28T02:45Z` · **Tracked Test Suite:** `413 passed`
+**Last Updated (UTC):** `2026-12-28T14:40Z` · **Tracked Test Suite:** `413 passed`
 
 > **Every agent (Codex, Gemini, Claude, etc.) MUST read [`AGENTS.md`](AGENTS.md) and this file before starting work, claim substantial tasks in Section 2 before editing, and release ownership after verifying tests and updating this file.**
 
@@ -10,10 +10,10 @@
 
 - **Project Objective:** Push a consumer-GPU (`8–16 GB` VRAM) single-pass non-thinking `Gemma-4-12B-it` Korean-to-English literary/webnovel translator as close as possible to frontier quality on **both** semantic fidelity and literary prose naturalness, validated with independent, contamination-free benchmarks.
 - **Current Champion Checkpoints (Local / Drive — Not Committed to Git):**
-  - **Best Fluency / 5-Suite OOD Champion (Frozen Baseline):** `MP k=4 full` (`models/v9_12b_mp_k4_full/`, `73.94` 5-suite `decision-2` Macro in `BF16 rp=1.08 gen`; `92.29` blind Neon MQM on `untouched_v2`).
-  - **Best Semantic Fidelity Champion (Phase 2 Winner):** `Arm C: Both+Rep` (`Drive/webnovel_tl_colab/phase2_factorial/armC_both_replay_adapter.zip`, `93.27` blind Neon MQM on sealed `untouched_v2`, **`-16.1%` verified semantic errors**, **`68.3%` Neon Fidelity `p = 0.0433`**, **`66.7%` Helium Overall**, `0` flips).
-- **Active Milestone:** **Phase 2.5 — Eliminating the SFT Fluency Tax While Preserving `Arm C`'s Fidelity Gain** (parallelizable with **Phase 1.5C — Non-Gemini Open-Weights Judge Calibration**).
-  - *Why this is the immediate bottleneck:* Phase 2's matched-budget Replay Control (`Arm 0`) proved that every SFT arm lost `82–88%` on Literary Fluency vs `MP k=4 full` because the 240 translation replay chunks came from Stage-1 SFT prose rather than `MP k=4`'s DPO-polished prose. Fixing that single confound unlocks **both** `Arm C`'s `+68.3%` semantic fidelity **and** `MP k=4`'s literary fluency in one single-pass model.
+  - **Primary Single-Pass 12B Pareto Champion (`SVD a050` — `50% MP k=4 + 50% Arm C`):** `Drive/webnovel_tl_colab/phase25_pareto/svd_a050_adapter.zip` (`mean_rel_svd_err = 0.0023`). Beat **both** parents across all `3/3` domains on strictly sealed **`untouched_v3`** (`30` scenes / `322` paras): **`95.35` Neon MQM** (`-13.8%` semantic errors vs `MP k=4`), **`78.3%` Helium (`p=0.0015`) / `70.0%` Neon (`p=0.0428`) Fidelity**, **exact Literary Fluency parity (`50.0%` Helium / `48.3%` Neon, `p=1.000`)**, **`75.0%` Helium (`p=0.0059`) / `70.0%` Neon (`p=0.0428`) Overall** (`0` flips), plus **`Suite A 83.7%`**, **`Suite B 86.8%`**, and **`Err(E) 56.0%` (`p=0.0156`)**.
+  - **Prior Fluency Baseline:** `MP k=4 full` (`models/v9_12b_mp_k4_full/`, `73.94` 5-suite `decision-2` Macro in `BF16 rp=1.08 gen`).
+  - **Highest Capability Checkpoint (`SelfRep lr=2e-5`):** `Drive/webnovel_tl_colab/phase25_pareto/armC_selfreplay_lr2e5_adapter.zip` (`Suite A 84.0%` [Reading `80%`, Rare `80%`], `Err(E) 64.0%` `p=0.0039`, `Self-Err 2/2 40.9%` — 3× `MP k=4` and above `Base 12B`).
+- **Active Milestone:** **Phase 1.5C — Non-Gemini Open-Weights Judge Calibration (`Qwen3` MQM + `MetricX-24-QE` / `CometKiwi`)** and **Phase 3 — Scaling Verifiable Capability Data (`3k–5k`) / Open-Weights Backbone Shootout (`Gemma-4-26B-A4B MoE` & `31B`) + Consumer Q4 GGUF Parity**.
 
 ---
 
@@ -23,7 +23,7 @@ Claim any substantial task here **before** editing code or launching GPU runs. R
 
 | Task ID | Scope / Files | Owner (Agent / Session) | Branch / Worktree | Status | Updated (UTC) |
 | --- | --- | --- | --- | --- | --- |
-| *(none currently claimed — ready for pickup)* | — | — | — | — | `2026-12-28T02:45Z` |
+| *(none currently claimed — ready for pickup)* | — | — | — | — | `2026-12-28T14:40Z` |
 
 ### Coordination Rules for Active Claims
 - **No overlapping edits** on the same files/modules without explicit coordination.
@@ -51,13 +51,16 @@ Full verified metrics live in [`RESULTS.md`](RESULTS.md); detailed chronological
   - Trained 4 matched-budget arms (`1,200` examples / `75` steps each from `MP k=4`, `0` overlap across all evals) on A100-40GB (`0` errors, `0` idle CU).
   - Pillar 2 restored error recall (`28% -> 60%`, `p = 0.0078`) and doubled self-error detection (`13.6% -> 31.8%`); `Arm C (Both+Rep)` unanimously won `dev_untouched_v1` and transferred to **sealed `untouched_v2`** (`Neon MQM 92.29 -> 93.27`, **`-16.1%` semantic errors**, **`68.3%` Neon Fidelity `p = 0.0433`**, **`66.7%` Helium / `61.7%` Neon Overall**, `0` flips).
 - [x] **Multi-Agent Repository Coordination Setup:** Established single-source-of-truth root docs (`AGENTS.md`, `PROGRESS.md`, `README.md`, `RESEARCH.md`, `RESULTS.md`) and archived superseded docs safely under `docs/archive/`.
+- [x] **Option 3 Phase 2.5 — Strict Single-Pass Pareto Win (`SVD a050`) & On-Policy Self-Replay Ablation (`untouched_v3`, `16.18 CU` 80 GB A100, `0` Idle CU):**
+  - Tested exact SVD LoRA merges (`svd_a025`, `svd_a050`) vs `MP k=4` on-policy self-replay (`armC_selfreplay_lr2e5`, `lr1e5`) at matched `1,200` budget (`0` leaks across all 8 eval suites, `0` unparsed across `10,800` probes).
+  - Confirmed our replay hypothesis (`SelfRep lr=1e-5` beat `MP k=4` on Fluency under both judges `53.3%`/`56.7%`; `SelfRep lr=2e-5` hit all-time highs `Suite A 84.0%`, `Err(E) 64.0%`, `Self-Err 40.9%`), while **`SVD a050` (`50% MP k=4 + 50% Arm C`)** won dev selection and achieved a **statistically significant dual-frontier strict Pareto win on strictly sealed `untouched_v3`** (`95.35` Neon MQM beating both parents `3/3` domains, `-13.8%` semantic errors; Helium `78.3%` Fid `p=0.0015` / `50.0%` Flu / `75.0%` Overall `p=0.0059`; Neon `70.0%` Fid `p=0.0428` / `48.3%` Flu / `70.0%` Overall `p=0.0428`; `0` flips; `Results §5.4`).
 
 ---
 
 ## 4. Known Blockers & Operational Constraints
 
 1. **External Gemini AI Studio API credits depleted (`HTTP 402 payment_required`):** Do not rely on paid AI Studio API calls (`GEMINI_API_KEY`) for bulk authoring or judging. Use zero-cost agent workflows, open-weights local/Colab models (`Qwen3`, `MetricX-24-QE`, `CometKiwi`), or user-approved billing resets.
-2. **`untouched_v2` has now been unsealed once (for Phase 2 `Arm C` vs `MP k=4`):** Treat `untouched_v2` as a recorded Phase 2 benchmark — **do not tune Phase 2.5 hyperparameters on `untouched_v2`**. Seal a fresh **`untouched_v3`** set (disjoint from all prior scenes) before final Phase 2.5 / Phase 3 claims.
+2. **`untouched_v2` and `untouched_v3` have each been unsealed once (Phase 2 & Phase 2.5):** Treat both as recorded historical benchmarks — **do not tune future hyperparameters on `untouched_v2` or `untouched_v3`**. Seal a fresh **`untouched_v4`** (`30` fresh disjoint Korean scenes) before final Phase 3 claims.
 3. **Google Drive CLI rate limits:** Intermittent `403 rateLimitExceeded` occurs on rapid consecutive Drive API calls; always wrap `gdrive` commands in a bounded retry loop with backoff.
 4. **GPU selection on Colab:** Prefer **A100** (`~9.6 CU/hr`, fits merged 12B BF16 inference cleanly) with **L4** fallback; avoid H100 unless explicitly requested. Always confirm `0 active sessions` after every run.
 
@@ -72,18 +75,18 @@ Full verified metrics live in [`RESULTS.md`](RESULTS.md); detailed chronological
 | `2026-12-26` | Do not run Online GRPO on `gemini-decision-2` alone | Stage 5.5 exposed severe Best-of-16 winner's curse under independent `helium` cross-judge (`54.1%` vs Greedy despite `+6.4` `decision-2` jump). |
 | `2026-12-27` | Keep single-pass non-thinking deployment as primary track; defer thinking-mode recovery | Unmodified Gemma-4 capped thinking (`256–512` tok) hits `97.5%–100%` forced closes and regresses `MP k=4` (`-10.9%` vs greedy on `helium`). |
 | `2026-12-28` | Select `Arm C (Both+Rep)` as Phase 2 winner; target on-policy self-replay / SVD merge next | `Arm C` unanimously beat `Arm A`, `Arm B`, and `Arm 0` on dev and cut sealed `untouched_v2` semantic errors `-16.1%` (`68.3%` Neon Fidelity, `p=0.043`); `Arm 0` isolated the Stage-1 SFT replay fluency tax (`13.3%` Fluency). |
+| `2026-12-28` | Promote `SVD a050` (`50% MP k=4 + 50% Arm C`) as new Single-Pass 12B Pareto Champion | Achieved dual-frontier statistically significant strict Pareto win on sealed `untouched_v3` (`75.0% p=0.0059` Helium / `70.0% p=0.0428` Neon Overall, `50.0%`/`48.3%` exact Fluency parity, `-13.8%` semantic errors, beating both parents `3/3` domains). |
 
 ---
 
 ## 6. Actionable Next Steps (Ready to Claim)
 
-1. **`P2.5-A` — Exact SVD LoRA Merge Sweep (`MP k=4 full <-> Arm C`, `α ∈ {0.25, 0.50, 0.75}`, ~10 min A100):**
-   - Use `scripts/merge_lora_adapters.py` on `roadmap_123/mp_k4_full_adapter.zip` and `phase2_factorial/armC_both_replay_adapter.zip` (both share identical `Gemma-4-12B-it` base and `r=32` target modules).
-   - Screen on `dev_untouched_v1` (blind MQM + position-swapped Fidelity & Fluency A/B vs `MP k=4`), `Aux 700`, and `Suite B` to test whether merging recovers `MP k=4`'s fluency while keeping `Arm C`'s `-16%` semantic error drop.
-2. **`P2.5-B` — On-Policy Self-Replay `Arm C-v2` & Post-`Arm C` DPO Fluency Polish (~30 min A100):**
-   - Replace the 240 Stage-1 SFT replay chunks in `Arm C` with `MP k=4 full`'s own high-fluency verified translations (filtered for `0` MQM errors) **and/or** run a light on-policy DPO fluency polish on top of `Arm C` (with counterbalanced verification retained in eval).
-   - Seal a fresh **`untouched_v3`** (`30` brand-new disjoint Korean scenes) before final evaluation.
-3. **`P1.5C` — Non-Gemini Open-Weights Judge Calibration:**
-   - Benchmark open-weights **`Qwen3` MQM** + reference-free neural QE (**`MetricX-24-QE` / `CometKiwi`**) on the `40`-item corruption set and real model outputs (`Base 12B`, `MP k=4`, `Arm C`, `Neon`) to eliminate Google-family judge circularity.
-4. **`P3-A` — Open-Weights Backbone & Logit-Teacher Shootout + Local Q4 Parity:**
-   - Benchmark `google/gemma-4-26b-a4b-it` (25.2B MoE, 4B active) and `google/gemma-4-31b-it` (30.7B dense, shared 262k tokenizer for true token-level Reverse-KL on-policy distillation), and measure `Q4_K_M / Q6_K` GGUF consumer-GPU parity for our best 12B checkpoint.
+1. **`P1.5C` — Non-Gemini Open-Weights Judge Calibration (Eliminate Google-Family Circularity):**
+   - Benchmark open-weights **`Qwen3` MQM** + reference-free neural QE (**`MetricX-24-QE` / `CometKiwi`**) on the `40`-item corruption set and real anonymized outputs (`Base 12B`, `MP k=4`, `SVD a050`, `Neon`) to verify our `SVD a050` Pareto win outside the Gemini judge family.
+2. **`P3-Scale` — Scaling Verifiable Capability Training (`3k–5k` Examples) + SVD Subspace Merge:**
+   - Phase 2/2.5 proved transfer & a strict Pareto win from only `960` pilot auxiliary examples (`75` steps). Scale Pillar 1 (`KLUE-MRC` has `17.5k` human train pairs, `KLUE-NLI` `25k`, plus disjoint kinship/archaic/idiom drills) + Pillar 2 counterbalanced verification to `3,000–5,000` examples, merge with `MP k=4` (or polish via fidelity-gated on-policy DPO), and evaluate on a fresh sealed **`untouched_v4`**!
+3. **`P3-Backbone` — Open-Weights Backbone / Logit-Teacher Shootout & Local Q4 GGUF Parity:**
+   - Benchmark `google/gemma-4-26b-a4b-it` (25.2B MoE, 4B active) and `google/gemma-4-31b-it` (30.7B dense, shared 262k tokenizer for true token-level Reverse-KL on-policy distillation) on `dev_untouched_v1` + `Suite A/B`.
+   - Export **`SVD a050`** via `scripts/export_gguf_colab.py` (`Q4_K_M`, `Q6_K`) and measure consumer `8–16 GB` GPU quality parity and tokens/sec.
+4. **`P3-OOD` — Optional `SVD a050` 5-Suite OOD + Frontier H2H Check:**
+   - Evaluate `SVD a050` on the historical `5`-suite OOD benchmark (`438` segments) + compare `SVD a050` directly against `Gemini 4 Hydrogen / Helium / Neon` on `untouched_v3` to measure how much of the frontier gap closed!

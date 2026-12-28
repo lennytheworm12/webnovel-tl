@@ -134,6 +134,44 @@ Evaluated across `53` chunks (`38` OOD + `15` newly frozen `dev_untouched_v1` sc
 
 ---
 
+## 5.4 Option 3 Phase 2.5 — Strict Pareto Win via Exact SVD Subspace Merge & Self-Replay Ablation (Sealed `untouched_v3`, `71.5m` on 80 GB A100, `16.18 CU`, `0` Errors)
+
+**Goal:** Eliminate Phase 2's Stage-1 SFT fluency tax (`11.7%–18.3%` Fluency vs `MP k=4 full`) without giving up `Arm C`'s semantic fidelity gain. Tested two remedies side-by-side:
+1. **Zero-training Exact SVD LoRA Merges (`MP k=4 <-> Arm C`, `α ∈ {0.25, 0.50}`, `mean_rel_svd_err = 0.0018–0.0023`):** Blends `MP k=4`'s DPO fluency subspace with `Arm C`'s verifiable-capability subspace (`scripts/merge_lora_adapters.py`).
+2. **On-Policy Self-Replay (`armC_selfreplay_lr2e5` & `lr1e5`):** Replaces *only* the `240` Stage-1 SFT replay chunks in `Arm C` with `240` domain-balanced, gate-passing, high-fluency `MP k=4 full` self-generated translations (`50` each `ko_1930_novel`, `multisession_dialogue`, `aihub_drama`, `kiss_idiom`; `40` `idiom_prose`; `0` overlap across all `8` eval suites; `0` skipped truncated examples at `--max-seq-len 2560`).
+
+### 5.4.1 Capability Acquisition & Blind `dev_untouched_v1` Pareto Frontier (`0` Unparsed Across `10,800` Probes; `0` Flips Across `240` A/B Pairs)
+
+| Arm *(Merged `BF16`, Single-Pass Greedy)* | Err(E) (`p` vs MP) | Self-Err `2/2` | Cln `2/2` | **Suite A (`600`)** | **Suite B `4/4`** | **Dev `v1` Neon MQM** (`SemErr`) | **Dev `v1` Helium Fid / Flu / Ovr** | **Dev `v1` Neon Fid / Flu / Ovr** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| `MP k=4 full` *(Init)* | 28.0% *(base)* | 13.6% | 72.0% | 82.2% | 86.6% | 96.17 *(28)* | — | — |
+| `Arm C` *(Stage-1 rep)* | 60.0% (`0.0078`) | 31.8% | 60.0% | 83.3% | 86.6% | 96.83 *(24)* | 50.0% / 10.0% / 40.0% | *(v2: 68.3% / 11.7% / 61.7%)* |
+| `SVD a025` *(75/25)* | 40.0% (`0.3750`) | 18.2% | **84.0%** | 83.3% | 86.2% | 96.00 *(29)* | 60.0% / 30.0% / 60.0% | 50.0% / 30.0% / 50.0% |
+| **`SVD a050` *(50/50, Dev Winner)*** | **56.0% (`0.0156`)** | 18.2% | **80.0%** | **83.7%** | **86.8% (HIGH)** | **96.89 *(23, #1)*** | **60.0%** / 36.7% / 46.7% | **86.7% (`13W–2L`)** / 20.0% / **86.7%** |
+| **`SelfRep lr=2e-5`** | **64.0% (`0.0039`, HIGH)** | **40.9% (3×!)** | 60.0% | **84.0% (HIGH)** | 86.2% | 96.37 *(26)* | 50.0% / **43.3%** / 53.3% | 43.3% / 36.7% / 40.0% |
+| **`SelfRep lr=1e-5`** | 60.0% (`0.0078`) | 27.3% | 64.0% | 83.8% | 86.2% | 96.55 *(26)* | 36.7% / **53.3% (BEATS MP)** | 33.3% / **56.7% (BEATS MP)** |
+
+- **Replay confound definitively confirmed:** Swapping Stage-1 SFT replay -> `MP k=4` self-replay vaulted Fluency from `10.0%` (`Arm C`) up to `43.3%` (`SelfRep lr=2e-5`) and **`53.3%` Helium / `56.7%` Neon** (`SelfRep lr=1e-5`, outright beating `MP k=4` on Fluency under both judges!), while pushing `SelfRep lr=2e-5` to all-time 12B capability highs (`Suite A 84.0%`, `HAERAE Reading 80.0%`, `Rare Words 80.0%`, `Err(E) 64.0%`, `Self-Err 40.9%`). However, replaying `MP k=4`'s own outputs anchored translation fidelity slightly closer to `MP k=4`, whereas **`SVD a050` (`50% MP k=4 + 50% Arm C`)** dominated `dev_untouched_v1` (#1 MQM `96.89`, fewest semantic errors `23`, #1 Neon Fidelity & Overall `86.7%` `13W–2L`, #1 Suite B `86.8%`).
+
+### 5.4.2 Final Strictly Sealed `untouched_v3` Verdict (`30` Brand-New Korean Scenes / `322` Paras, Unsealed Once After Dev Lock-In)
+
+*Zero overlap verified across `579` prior files / `83,500` paragraphs (`sha256: 0812c0ab...`). All 3 systems achieved `322/322` alignment, `0` warnings, `0` CJK leaks, `0` repetition loops; `0 / 198` ungrounded MQM spans dropped; `0 / 120` position flips across both blind A/B judges.*
+
+| System *(Sealed `untouched_v3`, 30 Scenes / 322 Paras)* | **Blind Neon MQM** | Crit / Maj / Min | **Semantic Errors** *(excl. fluency)* | `1930s` / `Dialogue` / `TED` MQM | Flu Awk |
+| --- | ---: | :---: | ---: | :---: | ---: |
+| `MP k=4 full` *(Prior Fluency Champion)* | 94.91 *(base)* | 1 / 45 / 23 | 65 (`42` mis, `15` pron, `6` idiom, `2` omit) | 90.00 / 98.40 / 97.90 | 4 |
+| `Arm C: Both+Rep` *(Phase 2 Fidelity Champion)* | 94.70 (-0.21) | 2 / 43 / 23 | 62 (`36` mis, `18` pron, `7` idiom, `1` hall) | 89.92 / 98.67 / 96.89 | 6 |
+| **`SVD a050` (`50% MP k=4 + 50% Arm C`)** | **95.35 (+0.44)** | **1 / 41 / 19** | **56 (`-13.8%` vs MP! `34` mis, `14` pron, `7` idiom, `1` omit, `0` hall)** | **90.61 / 98.77 / 98.18 (BEATS BOTH 3/3!)** | 5 |
+
+| Independent Blind Judge (`SVD a050` vs `MP k=4`, `60` Swapped Pairs / `30` Scenes, `0` Flips) | **Semantic Fidelity** | **Literary Fluency** | **Overall Winner** |
+| --- | --- | --- | --- |
+| **`Gemini Helium (Low)`** | **`78.3%`** (`44W/6T/10L`; strict `22W–5L`, **`p = 0.0015`**) | **`50.0%`** (`12W–12L`, **`p = 1.000`** parity!) | **`75.0%`** (`21W–6L`, **`p = 0.0059`**; wins 3/3 domains) |
+| **`Gemini Neon (Low)`** | **`70.0%`** (`42W/0T/18L`; strict `21W–9L`, **`p = 0.0428`**) | **`48.3%`** (`10W–11L`, **`p = 1.000`** parity!) | **`70.0%`** (`21W–9L`, **`p = 0.0428`**) |
+
+- **Verdict — Strict Single-Pass Pareto Champion Established (`SVD a050`):** `SVD a050` (`50% MP k=4 full + 50% Arm C`, zero extra inference compute) beats **both** parents across all `3/3` sealed `untouched_v3` domains in Neon MQM (`-13.8%` semantic errors vs `MP k=4`, `-9.7%` vs `Arm C`), wins **Semantic Fidelity** (`78.3% p=0.0015` Helium / `70.0% p=0.0428` Neon) and **Overall** (`75.0% p=0.0059` Helium / `70.0% p=0.0428` Neon) with **exact Literary Fluency parity (`50.0%` Helium / `48.3%` Neon, `p = 1.000`)**, and simultaneously beats `MP k=4` on `Suite A` (`+1.5 pp`), `Suite B` (`86.8%`), and counterbalanced error detection (`+28.0 pp Err(E)`, `p = 0.0156`).
+
+---
+
 ## 6. Historical Qwen3 & Multi-Chapter Baselines (Reference Summary)
 
 Full tables live in [`docs/archive/EXPERIMENTS_LOG_L1_L49.md`](docs/archive/EXPERIMENTS_LOG_L1_L49.md) and [`benchmarks/results/`](benchmarks/results/).
@@ -145,7 +183,7 @@ Full tables live in [`docs/archive/EXPERIMENTS_LOG_L1_L49.md`](docs/archive/EXPE
 
 ## 7. Distilled Project Findings (Carry Forward)
 
-1. **Verifiable auxiliary post-training transfers to open-ended literary translation fidelity (`Lesson #49`):** Combining Korean comprehension + counterbalanced bilingual verification restored collapsed error rejection (`p = 0.0078`) and cut verified semantic errors `-16.1%` on brand-new unseen Korean prose (`Neon Fidelity 68.3%`, `p = 0.0433`).
-2. **Replay source matters as much as objective (`Lessons #44, #49`):** Replaying stale DPO pairs hurt dev (`-0.59`), and replaying Stage-1 SFT targets over a DPO policy caused a uniform `82–88%` Fluency tax even on `Arm 0` (`100%` replay). Future replay must come from current-policy verified generations.
+1. **Verifiable auxiliary post-training + exact SVD subspace merging yields a strict single-pass Pareto win (`Lessons #49–#50`):** Combining Korean comprehension + counterbalanced bilingual verification (`Arm C`) cut semantic errors `-16.1%` on sealed `untouched_v2`, and blending `50% MP k=4 + 50% Arm C` (`SVD a050`, `mean_rel_svd_err = 0.0023`) beat **both** parents across all `3/3` domains on sealed `untouched_v3` (`-13.8%` semantic errors vs `MP k=4`; `78.3%` Helium / `70.0%` Neon Fidelity; `75.0% p=0.0059` Helium / `70.0% p=0.0428` Neon Overall) with **exact Literary Fluency parity (`50.0%` / `48.3%`, `p = 1.000`)**.
+2. **Replay source directly controls the fluency–fidelity axis (`Lessons #44, #49–#50`):** Replaying stale DPO pairs hurt dev (`-0.59`), Stage-1 SFT replay over DPO caused a uniform `82–88%` Fluency tax, and `MP k=4` self-replay (`SelfRep lr=1e-5`) fully restored/exceeded Fluency (`53.3%–56.7%`) and broke capability records (`Suite A 84.0%`, `Self-Err 40.9%`) while anchoring translation errors closer to `MP k=4`. Exact SVD merging cleanly separated and combined the best of both subspaces.
 3. **Never optimize a single 1-token judge (`Lesson #45`):** `gemini-decision-2` catches gross errors (`97.5%`) yet suffers severe winner's curse when selecting among fluent same-policy rollouts. Always verify with source-grounded MQM + independent position-swapped Fidelity/Fluency A/B.
 4. **Always match weight precision & isolate prompt repetition penalties (`Lesson #39`):** `BF16` vs `NF4` shifts 12B scores by `1.0–1.7` points; `--rep-penalty-scope generated` (`1.08`) prevents glossary/rolling-tail penalties from causing clause omissions.

@@ -42,8 +42,9 @@ Every experiment must follow these non-negotiable standards:
 | Stage 5.5 | Oracle Best-of-16, `untouched_v1`, independent cross-judge & Thinking-ON | **Done** | Exposed `decision-2` winner's curse & Fluency-vs-Fidelity split (`Results §3`). |
 | Option 3 / P1–P1.5 | MQM calibration, counterbalanced verif, Suite A (`600`), Suite B (`500` quads) | **Done** | Ruled out YES-bias (`p=0.0078`); pinpointed 4 exact 12B deficits (`Results §4`). |
 | Option 3 / P2 | 5-arm matched-budget verifiable capability factorial + sealed `untouched_v2` | **Done** | **`Arm C` proved transfer:** `-16.1%` semantic errors, `68.3%` Neon Fidelity (`p=0.043`), isolated SFT replay fluency tax (`Results §5`). |
-| **Option 3 / P2.5** | **Eliminate SFT fluency tax while preserving `Arm C` fidelity** | **Active Next** | SVD merge (`MP k=4 <-> Arm C`) + On-Policy Self-Replay `Arm C-v2` / post-`Arm C` DPO polish (`§4.1`). |
-| **Phase 1.5C** | **Non-Gemini open-weights judge calibration (`Qwen3` MQM + `MetricX-QE`)** | **Active Next** | Remove Google-family circularity from final evaluation (`§4.2`). |
+| **Option 3 / P2.5** | **Eliminate SFT fluency tax via SVD merge & self-replay (`untouched_v3`)** | **Done** | **`SVD a050` (`50% MP k=4 + 50% Arm C`) achieved strict dual-frontier Pareto win:** `78.3%`/`70.0%` Fid, `50.0%`/`48.3%` exact Fluency parity, `75.0%`/`70.0%` Overall (`p=0.0059`/`0.0428`), `-13.8%` semantic errors (`Results §5.4`). |
+| **Phase 1.5C** | **Non-Gemini open-weights judge calibration (`Qwen3` MQM + `MetricX-QE`)** | **Active Next** | Remove Google-family circularity and independently validate `SVD a050` (`§4.2`). |
+| **Option 3 / P3** | **Scale verifiable capability data (`3k–5k`) + SVD / DPO polish (`untouched_v4`)** | **Active Next** | Phase 2/2.5 used only `960` pilot aux examples; scale `KLUE-MRC`/`NLI` + targeted drills (`§4.1`). |
 | Roadmap #6 | On-policy distillation (prefix continuations & 31B Reverse-KL logits) | **Planned** | Benchmark `Gemma-4-31B-it` / `26B-A4B MoE` first; test mode-seeking Reverse-KL (`§4.3`). |
 | Roadmap #7 | Multi-objective online GRPO (calibrated verifier + variable entropy) | **Planned** | Blocked until Phase 1.5C calibrated verifier is validated (`§4.4`). |
 | Roadmap #8–#10 | Native Gemma-4 reasoning recovery, learned multipass & adaptive routing | **Deferred** | Secondary inference-time track once direct single-pass ceiling is exhausted (`§4.5`). |
@@ -52,16 +53,10 @@ Every experiment must follow these non-negotiable standards:
 
 ## 4. Active & Planned Experimental Designs
 
-### 4.1 Phase 2.5 — Keeping *Both* `Arm C` Fidelity and `MP k=4` Fluency (Highest Priority)
-- **Hypothesis:** `Arm C`'s `+68.3%` semantic fidelity gain and `MP k=4`'s `93.3%` literary fluency sit in separable adapter subspaces (or were only separated because Phase 2 replayed Stage-1 SFT prose instead of `MP k=4`'s own DPO prose).
-- **Experiment 2.5A (Fast SVD Subspace Merge, ~10 min A100):**
-  - Compute exact QR/SVD effective weight blends `(1-α)ΔW_{MPk4} + αΔW_{ArmC}` for `α ∈ {0.25, 0.50, 0.75}` via `scripts/merge_lora_adapters.py`.
-  - Evaluate on `dev_untouched_v1` (blind Neon MQM + dual-frontier Fidelity/Fluency A/B vs `MP k=4`), `Aux 700`, and `Suite B`.
-  - *Success criterion:* Beats `MP k=4` on **both** Semantic Fidelity (`> 55%` / lower MQM semantic errors) **and** holds Literary Fluency `>= 45%` (eliminating the `12–18%` Fluency tax).
-- **Experiment 2.5B (On-Policy Self-Replay `Arm C-v2` + Optional Post-`Arm C` DPO Polish, ~30 min A100):**
-  - Replace the 240 Stage-1 SFT replay chunks in `Arm C` with `240` MQM-verified (`0`-error) **`MP k=4 full` self-generated translations** (`armC_selfreplay`), matched at identical `1,200` examples / `75` steps.
-  - Optionally compare against a short (`30–50` step) **Post-`Arm C` On-Policy Multi-Pair DPO** polish initialized from `Arm C` using fresh `Arm C` rollouts gated by MQM/calibrated fidelity + fluency.
-  - **Final test:** Lock in the best Phase 2.5 checkpoint strictly on `dev_untouched_v1` + `Suite A/B`, then unseal a brand-new **`untouched_v3`** (`30` unseen native Korean scenes) **once**!
+### 4.1 Phase 3 — Scaling Verifiable Capability Data (`3k–5k`) After Phase 2.5's Strict Pareto Win
+- **Completed Phase 2.5 validation (`Results §5.4`):** Exact SVD merging (`SVD a050`: `50% MP k=4 + 50% Arm C`, `mean_rel_svd_err = 0.0023`) solved the fluency trade-off on sealed `untouched_v3` (`75.0% p=0.0059` Helium / `70.0% p=0.0428` Neon Overall, `50.0%`/`48.3%` exact Fluency parity, `-13.8%` semantic errors), while `SelfRep lr=1e-5` independently confirmed that replacing Stage-1 SFT replay with `MP k=4` self-replay eliminates the fluency tax (`53.3%`/`56.7%` Fluency).
+- **Phase 3 Scaling Hypothesis:** Because `Arm C` achieved this jump from only **`960` pilot auxiliary examples (`75` steps)**, scaling Pillar 1 (`KLUE-MRC` `17.5k` human train + `KLUE-NLI` `25k` + targeted kinship/archaic/idiom drills) and Pillar 2 counterbalanced verification to **`3,000–5,000` examples** — then blending via exact SVD merge with `MP k=4` (or fidelity-gated on-policy DPO polish) — should push single-pass literary fidelity substantially closer to frontier `Neon` while retaining full DPO prose quality.
+- **Sealed Evaluation Rule:** Lock in the best scaled checkpoint on `dev_untouched_v1` + `Suite A/B`, then unseal a brand-new **`untouched_v4`** (`30` unseen native Korean scenes) **once**.
 
 ### 4.2 Phase 1.5C — Non-Gemini Open-Weights Judge Calibration
 - **Hypothesis:** Calibrating independent open-weights evaluators eliminates Google-family bias and enables trustworthy online RL rewards.

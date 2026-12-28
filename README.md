@@ -22,13 +22,14 @@ Context-aware Korean-to-English literary and webnovel translation pipeline targe
 
 Full scoreboards, per-domain breakdowns, ablations, and statistical tests live in **[`RESULTS.md`](RESULTS.md)**.
 
-| Checkpoint *(Gemma-4-12B-it, Single-Pass Non-Thinking `BF16`)* | 5-Suite OOD Macro (`decision-2`) | Suite A (`600` Human KO) | Suite B (`500` Quads `4/4`) | Sealed `untouched_v2` Neon MQM (`345` paras) | Sealed `untouched_v2` Semantic Errors |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `Gemma-4-12B-it` Base *(zero-shot)* | 65.06 *(NF4)* | 81.7% | 85.6% | 90.27 | 73 |
-| `MP k=4 full` *(2-Stage SFT + On-Policy Multi-Pair DPO)* | **73.94** *(+8.88)* | 82.2% | 86.6% | 92.29 *(+2.02)* | 62 |
-| **`Arm C: Both+Rep`** *(+Verifiable Comprehension & Verification)* | *(Phase 2.5 merge next)* | **83.3%** | 86.6% *(Kin +9.5 pp)* | **93.27 (+0.98)** | **52 (`-16.1%`)** |
+| Checkpoint *(Gemma-4-12B-it, Single-Pass Non-Thinking `BF16`)* | 5-Suite OOD Macro (`decision-2`) | Suite A (`600` Human KO) | Suite B (`500` Quads `4/4`) | Sealed `untouched_v2` / `v3` Neon MQM | Blind Dual-Frontier vs `MP k=4` (Fid / Flu / Ovr) |
+| --- | ---: | ---: | ---: | :---: | :---: |
+| `Gemma-4-12B-it` Base *(zero-shot)* | 65.06 *(NF4)* | 81.7% | 85.6% | `v2`: 90.27 (`73` sem err) | — |
+| `MP k=4 full` *(2-Stage SFT + Multi-Pair DPO)* | **73.94** *(+8.88)* | 82.2% | 86.6% | `v2`: 92.29 / `v3`: 94.91 (`65` sem err) | baseline |
+| `Arm C: Both+Rep` *(+960 Verifiable Aux Tasks)* | — | 83.3% | 86.6% | `v2`: **93.27** (`-16.1%`) / `v3`: 94.70 | `v2`: `65–68%` / `12–18%` / `62–67%` |
+| **`SVD a050` (`50% MP k=4 + 50% Arm C`)** | *(Phase 3 OOD next)* | **83.7%** | **86.8%** | `v3`: **95.35 (`56` sem err, `-13.8%`!)** | **`v3`: `70–78%` / `48–50%` / `70–75%` (`p≤0.043`)** |
 
-On strictly sealed `untouched_v2` (`30` brand-new native Korean scenes / `345` paragraphs, unsealed once after dev selection), `Arm C` won **Semantic Fidelity `68.3%`** (`18W–7L`, `p = 0.0433` under blind position-swapped `Gemini Neon`) and **Overall** under both independent judges (`66.7%` Helium / `61.7%` Neon, `0` position flips), while our matched-budget Replay Control isolated a Stage-1 SFT replay fluency tax targeted in **Phase 2.5** (see [`RESEARCH.md`](RESEARCH.md) and [`PROGRESS.md`](PROGRESS.md)).
+On strictly sealed **`untouched_v3`** (`30` brand-new native Korean scenes / `322` paragraphs, unsealed once after dev selection), **`SVD a050`** achieved a **strict dual-frontier Pareto win over `MP k=4 full`** with zero extra inference compute: beating both parents across all `3/3` domains in blind Neon MQM (`-13.8%` semantic errors), winning **Semantic Fidelity** (`78.3% p=0.0015` Helium / `70.0% p=0.0428` Neon) and **Overall** (`75.0% p=0.0059` Helium / `70.0% p=0.0428` Neon, `0` flips), while maintaining **exact Literary Fluency parity (`50.0%` / `48.3%`, `p = 1.000`)** — see [`RESULTS.md`](RESULTS.md) and [`PROGRESS.md`](PROGRESS.md).
 
 ---
 
